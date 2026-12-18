@@ -89,6 +89,40 @@ def _parser():
             )
             p.add_argument("--no-cache", action="store_true")
             p.add_argument("--home-attacks", choices=["left", "right"])
+            p.add_argument("--video2", type=Path, help="optional second camera video for dual-camera fusion")
+            p.add_argument("--calibration2", type=Path, help="calibration JSON for --video2")
+            p.add_argument("--offset-s", type=float, help="manual Cam 2 sync offset in seconds (default: auto-sync)")
+
+    analytics_p = sub.add_parser(
+        "analytics", help="compute SofaScore / FotMob Pro match & player analytics JSON"
+    )
+    analytics_p.add_argument("folder", type=Path)
+    analytics_p.add_argument("-o", type=Path, help="optional output JSON file")
+
+    fuse_p = sub.add_parser(
+        "fuse", help="fuse two calibrated camera tracking folders onto one unified 2D pitch"
+    )
+    fuse_p.add_argument("cam1", type=Path)
+    fuse_p.add_argument("cam2", type=Path)
+    fuse_p.add_argument("-o", type=Path, required=True)
+    fuse_p.add_argument("--offset-s", type=float, help="manual sync offset (t_cam1 - t_cam2)")
+    fuse_p.add_argument("--no-auto-sync", action="store_true")
+    fuse_p.add_argument("--match-radius", type=float, default=2.8)
+
+    studio_p = sub.add_parser(
+        "studio", help="launch interactive SofaScore/FotMob Match Center & 1-Cam/2-Cam Upload Studio"
+    )
+    studio_p.add_argument("--dir", type=Path, default=Path("build"))
+    studio_p.add_argument("--host", default="127.0.0.1")
+    studio_p.add_argument("--port", type=int, default=8765)
+    studio_p.add_argument("--no-open", action="store_true")
+
+    report_p = sub.add_parser(
+        "report", help="export standalone interactive HTML Match Center report"
+    )
+    report_p.add_argument("folders", type=Path, nargs="+")
+    report_p.add_argument("-o", type=Path, required=True)
+    report_p.add_argument("--title", default="OpenPitch Match Center")
     return parser
 
 
@@ -149,9 +183,65 @@ def _extract_command(args):
 
         with tempfile.TemporaryDirectory(prefix="pitch-replay-") as temp:
             cfg.cache_dir = Path(temp)
-            run_extract(args.video, args.o, cfg, progress)
+            clip1 = run_extract(
+                args.video,
+                (args.o / "cam1_tracking") if args.video2 else args.o,
+                cfg,
+                progress,
+            )
     else:
-        run_extract(args.video, args.o, cfg, progress)
+        clip1 = run_extract(
+            args.video,
+            (args.o / "cam1_tracking") if args.video2 else args.o,
+            cfg,
+            progress,
+        )
+
+    if args.video2 is not None:
+        if not args.video2.is_file():
+            raise ValueError(f"Unreadable video2: {args.video2}")
+        if args.calibration2 is None and args.pitch_weights is None:
+            raise ValueError("--calibration2 (or --pitch-weights) is required when --video2 is set")
+        with VideoReader(args.video2, args.start, args.end) as reader2:
+            fps2 = reader2.info.fps
+        mapper2 = (
+            KeyframeFlowMapper(load_calibration(args.calibration2))
+            if args.calibration2
+            else KeypointModelMapper(args.pitch_weights, args.device)
+        )
+        if isinstance(mapper2, KeyframeFlowMapper) and not __import__("math").isclose(
+            mapper2.calibration.fps, fps2, rel_tol=0.001
+        ):
+            raise ValueError(
+                f"calibration2 fps {mapper2.calibration.fps:g} does not match video2 fps {fps2:g}"
+            )
+        cfg2 = ExtractConfig(
+            args.start,
+            args.end,
+            args.device,
+            detector,
+            mapper2,
+            home_attacks=None,
+        )
+
+        def progress2(stage, i, n):
+            print(f"cam2 · {stage}: {i}/{n}", flush=True)
+
+        clip2 = run_extract(args.video2, args.o / "cam2_tracking", cfg2, progress2)
+        from .multicam import fuse_clips, save_fused_clip
+
+        fused, rep, extra = fuse_clips(
+            clip1,
+            clip2,
+            offset_s=args.offset_s,
+            auto_sync=(args.offset_s is None),
+        )
+        save_fused_clip(fused, rep, extra, args.o)
+        print(
+            f"fused dual-camera clip: union coverage {rep.union_coverage_pct:.1f}%, "
+            f"offset {rep.offset_s:+.3f}s, cross-cam RMSE {rep.cross_camera_rmse_m} m",
+            flush=True,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,6 +269,44 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command in ("calibrate", "extract"):
             _extract_command(args)
+        elif args.command == "analytics":
+            from .analytics import full_analytics
+
+            result = full_analytics(load_clip(args.folder))
+            text = json.dumps(result, indent=2, allow_nan=False)
+            if args.o is not None:
+                args.o.parent.mkdir(parents=True, exist_ok=True)
+                args.o.write_text(text + "\n", encoding="utf-8")
+            else:
+                print(text)
+        elif args.command == "fuse":
+            from dataclasses import asdict
+            from .multicam import fuse_clips, save_fused_clip
+
+            c1, c2 = load_clip(args.cam1), load_clip(args.cam2)
+            fused, rep, extra = fuse_clips(
+                c1,
+                c2,
+                offset_s=args.offset_s,
+                auto_sync=(not args.no_auto_sync and args.offset_s is None),
+                match_radius_m=args.match_radius,
+            )
+            save_fused_clip(fused, rep, extra, args.o)
+            print(json.dumps(asdict(rep), indent=2, allow_nan=False))
+        elif args.command == "studio":
+            from .studio import run_studio
+
+            run_studio(
+                build_dir=args.dir,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_open,
+            )
+        elif args.command == "report":
+            from .studio import export_static_report
+
+            out = export_static_report(args.folders, args.o, title=args.title)
+            print(f"Saved interactive Match Center report to {out}")
         else:
             dimensions = (
                 _size(args.size or ("3840x1080" if args.side_by_side else "1920x1080"))

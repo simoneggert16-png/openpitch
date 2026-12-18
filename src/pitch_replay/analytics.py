@@ -1,0 +1,1487 @@
+"""SofaScore / FotMob-grade football match & player analytics from 1-cam or 2-cam tracking.
+
+Computes tactical, event, physical, and rating metrics strictly from observed
+2D pitch trajectories, ball kinematics, and camera coverage polygons:
+- Expected Goals (geometric + defender-pressure xG) & Karun Singh 12x8 Expected Threat (xT)
+- SofaScore-style Attack Momentum timeline
+- Passing accuracy, direction/length breakdown, Progressive Passes, Line-Breaking
+  Passes, Switches of Play, Crosses, Deep Completions, Key Passes & Passing Network
+- Progressive Carries, Final-Third Entries, Box Touches & Field Tilt %
+- PPDA, Pressing Events, Proximity Duels Won %, Interceptions, High & Counter-Press
+  (Gegenpressing) Ball Recoveries, High/Mid/Low Block % & Team Compactness
+- 5 FIFA EPTS Speed Zones + High-Intensity Accelerations / Decelerations
+- Tactical Role & Formation inference + 3.0-10.0 SofaScore/FotMob Player Ratings & MVP
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+
+from .multicam import load_multicam_meta
+from .stats import (
+    attack_directions,
+    possession,
+    position_series,
+    smoothed_speed,
+    sprints,
+    track_kinematics,
+)
+from .tracking import Clip
+
+# Empirical Karun Singh 12x8 Expected Threat (xT) pitch surface (attacking left -> right).
+XT_GRID_12X8 = np.array(
+    [
+        [0.00638303, 0.00779616, 0.00844854, 0.00977659, 0.01126267, 0.01248344, 0.01473596, 0.01745060, 0.02122129, 0.02756312, 0.03485072, 0.03792590],
+        [0.00750072, 0.00878589, 0.00942382, 0.01059490, 0.01214719, 0.01384540, 0.01611813, 0.01870347, 0.02401521, 0.02953272, 0.04066992, 0.04647721],
+        [0.00887990, 0.00977745, 0.01001304, 0.01110462, 0.01269174, 0.01429128, 0.01685596, 0.01935132, 0.02412240, 0.02855202, 0.05491138, 0.06442595],
+        [0.00941056, 0.01082722, 0.01016549, 0.01132376, 0.01262646, 0.01484598, 0.01689528, 0.01997070, 0.02385149, 0.03511326, 0.10805102, 0.25745362],
+        [0.00941056, 0.01082722, 0.01016549, 0.01132376, 0.01262646, 0.01484598, 0.01689528, 0.01997070, 0.02385149, 0.03511326, 0.10805102, 0.25745362],
+        [0.00887990, 0.00977745, 0.01001304, 0.01110462, 0.01269174, 0.01429128, 0.01685596, 0.01935132, 0.02412240, 0.02855202, 0.05491138, 0.06442595],
+        [0.00750072, 0.00878589, 0.00942382, 0.01059490, 0.01214719, 0.01384540, 0.01611813, 0.01870347, 0.02401521, 0.02953272, 0.04066992, 0.04647721],
+        [0.00638303, 0.00779616, 0.00844854, 0.00977659, 0.01126267, 0.01248344, 0.01473596, 0.01745060, 0.02122129, 0.02756312, 0.03485072, 0.03792590],
+    ],
+    dtype=float,
+)
+
+
+def xt_value(
+    x: float, y: float, attack_sign: int, length: float = 105.0, width: float = 68.0
+) -> float:
+    """Bilinearly interpolated Expected Threat (xT) for attacking toward `attack_sign * +x`."""
+    ax = float(np.clip(attack_sign * x, -length / 2, length / 2))
+    ay = float(np.clip(attack_sign * y, -width / 2, width / 2))
+    u = ((ax + length / 2) / length) * 12.0 - 0.5
+    v = ((ay + width / 2) / width) * 8.0 - 0.5
+    u = float(np.clip(u, 0.0, 11.0))
+    v = float(np.clip(v, 0.0, 7.0))
+    i0, j0 = int(math.floor(v)), int(math.floor(u))
+    i1, j1 = min(7, i0 + 1), min(11, j0 + 1)
+    du, dv = u - j0, v - i0
+    val = (
+        (1 - dv) * (1 - du) * XT_GRID_12X8[i0, j0]
+        + (1 - dv) * du * XT_GRID_12X8[i0, j1]
+        + dv * (1 - du) * XT_GRID_12X8[i1, j0]
+        + dv * du * XT_GRID_12X8[i1, j1]
+    )
+    return float(val)
+
+
+def _xt_cell(
+    x: float, y: float, attack_sign: int, length: float = 105.0, width: float = 68.0
+) -> tuple[int, int]:
+    ax = float(np.clip(attack_sign * x, -length / 2, length / 2 - 1e-6))
+    ay = float(np.clip(attack_sign * y, -width / 2, width / 2 - 1e-6))
+    col = int(np.clip(math.floor(((ax + length / 2) / length) * 12), 0, 11))
+    row = int(np.clip(math.floor(((ay + width / 2) / width) * 8), 0, 7))
+    return row, col
+
+
+def _effective_directions(clip: Clip) -> tuple[dict[str, int], str]:
+    """Use strict attack_directions when available, else best-effort team mean-x fallback."""
+    strict = attack_directions(clip)
+    if strict is not None:
+        src = "metadata" if clip.meta.home_attacks else "inferred"
+        return strict, src
+    usable = np.fromiter((clip.usable(f) for f in range(clip.meta.n_frames)), bool)
+    df = clip.frames
+    df = df.loc[df.observed & usable[df.frame.to_numpy()] & df.role.isin(["home", "away"])]
+    if not df.empty:
+        means = df.groupby("role").x.mean()
+        if "home" in means and "away" in means and abs(means["home"] - means["away"]) > 0.5:
+            sign = 1 if means["home"] < means["away"] else -1
+            return {"home": sign, "away": -sign}, "heuristic_mean_x"
+    return {"home": 1, "away": -1}, "default_right"
+
+
+def _inside_convex(polygon: np.ndarray | None, pts: np.ndarray) -> np.ndarray:
+    if polygon is None or len(polygon) < 3 or len(pts) == 0:
+        return np.zeros(len(pts), dtype=bool)
+    pos = np.ones(len(pts), dtype=bool)
+    neg = np.ones(len(pts), dtype=bool)
+    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+        cross = (b[0] - a[0]) * (pts[:, 1] - a[1]) - (b[1] - a[1]) * (pts[:, 0] - a[0])
+        pos &= cross >= -1e-5
+        neg &= cross <= 1e-5
+    return pos | neg
+
+
+def _camera_diagnostics(clip: Clip) -> dict:
+    multicam = getattr(clip, "_multicam_meta", None) or load_multicam_meta(clip._folder)
+    usable_frames = [f for f in range(clip.meta.n_frames) if clip.usable(f)]
+    df = clip.frames
+    obs_players = (
+        df.loc[df.observed & df.role.isin(["home", "away"])]
+        .groupby("frame")
+        .size()
+    )
+    mean_players = (
+        float(np.mean([obs_players.get(f, 0) for f in usable_frames]))
+        if usable_frames
+        else 0.0
+    )
+
+    if multicam and "report" in multicam:
+        rep = multicam["report"]
+        cov = float(rep.get("union_coverage_pct", 0.0))
+        return {
+            "camera_mode": "dual_camera",
+            "confidence_tier": "Dual-Camera Pro" if cov >= 70 else "Dual-Camera Overlap",
+            "usable_frames": len(usable_frames),
+            "total_frames": clip.meta.n_frames,
+            "mean_pitch_coverage_pct": round(cov, 1),
+            "cam1_coverage_pct": rep.get("cam1_coverage_pct"),
+            "cam2_coverage_pct": rep.get("cam2_coverage_pct"),
+            "sync_offset_s": rep.get("offset_s"),
+            "cross_camera_rmse_m": rep.get("cross_camera_rmse_m"),
+            "mean_visible_players": round(mean_players, 1),
+        }
+
+    if clip.view is None and clip.meta.source_video is None:
+        return {
+            "camera_mode": "full_pitch_tracking",
+            "confidence_tier": "Full-Pitch Stadium Tracking",
+            "usable_frames": len(usable_frames),
+            "total_frames": clip.meta.n_frames,
+            "mean_pitch_coverage_pct": 100.0 if usable_frames else 0.0,
+            "mean_visible_players": round(mean_players, 1),
+        }
+
+    length, width = clip.meta.pitch_length, clip.meta.pitch_width
+    gx = np.linspace(-length / 2 + 1.5, length / 2 - 1.5, 35)
+    gy = np.linspace(-width / 2 + 1.5, width / 2 - 1.5, 22)
+    gxx, gyy = np.meshgrid(gx, gy)
+    grid_pts = np.column_stack((gxx.ravel(), gyy.ravel()))
+    step = max(1, len(usable_frames) // 80) if usable_frames else 1
+    sampled = usable_frames[::step]
+    covs = []
+    for f in sampled:
+        poly = clip.visible_polygon(f)
+        if poly is not None:
+            covs.append(float(_inside_convex(poly, grid_pts).mean() * 100.0))
+    mean_cov = float(np.mean(covs)) if covs else 0.0
+    return {
+        "camera_mode": "single_camera",
+        "confidence_tier": (
+            "Single-Camera Wide Tactical"
+            if mean_cov >= 55
+            else "Single-Camera Broadcast (In-View Adjusted)"
+        ),
+        "usable_frames": len(usable_frames),
+        "total_frames": clip.meta.n_frames,
+        "mean_pitch_coverage_pct": round(mean_cov, 1),
+        "mean_visible_players": round(mean_players, 1),
+    }
+
+
+def _point_in_triangle(pt: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    def sign(p1, p2, p3):
+        return (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
+
+    d1, d2, d3 = sign(pt, a, b), sign(pt, b, c), sign(pt, c, a)
+    has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
+    has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
+    return not (has_neg and has_pos)
+
+
+def _shot_xg(
+    x: float,
+    y: float,
+    attack_sign: int,
+    opp_points: np.ndarray,
+    length: float = 105.0,
+) -> tuple[float, float, float, int]:
+    """Geometric goal-angle + defender-cone-blockers + pressure xG model."""
+    goal_x = attack_sign * (length / 2.0)
+    dx = max(0.4, abs(goal_x - x))
+    dy = abs(y)
+    dist_m = math.hypot(dx, dy)
+    post_half = 3.66
+    # Visible goal angle subtended by the two posts at (goal_x, +-3.66).
+    v1 = np.array([goal_x - x, -post_half - y], dtype=float)
+    v2 = np.array([goal_x - x, post_half - y], dtype=float)
+    cos_ang = float(
+        np.clip(
+            np.dot(v1, v2) / max(1e-6, np.linalg.norm(v1) * np.linalg.norm(v2)),
+            -1.0,
+            1.0,
+        )
+    )
+    angle_rad = math.acos(cos_ang)
+
+    ball_pt = np.array([x, y], dtype=float)
+    p_left = np.array([goal_x, -post_half], dtype=float)
+    p_right = np.array([goal_x, post_half], dtype=float)
+
+    blockers = 0
+    nearest_def = 99.0
+    if len(opp_points) > 0:
+        dists = np.linalg.norm(opp_points - ball_pt, axis=1)
+        nearest_def = float(dists.min())
+        for op in opp_points:
+            if _point_in_triangle(op, ball_pt, p_left, p_right):
+                blockers += 1
+
+    # Discount 1 player in the cone as the goalkeeper; additional players are outfield shot-blockers.
+    outfield_blockers = max(0, blockers - 1)
+    z = (
+        -1.15
+        + 1.95 * angle_rad
+        - 0.085 * dist_m
+        - 0.45 * min(outfield_blockers, 3)
+        - (0.35 if nearest_def < 1.8 else 0.0)
+    )
+    xg = 1.0 / (1.0 + math.exp(-z))
+    return float(np.clip(xg, 0.01, 0.96)), round(dist_m, 2), round(math.degrees(angle_rad), 1), outfield_blockers
+
+
+def _detect_possession_spells(
+    clip: Clip, owners: pd.DataFrame, frame_lookup: dict[tuple[int, int], tuple[float, float]]
+) -> list[dict]:
+    """Group consecutive known-owner frames into player possession spells."""
+    known = owners.dropna(subset=["owner_track_id", "owner_role"])
+    if known.empty:
+        return []
+    spells = []
+    cur = None
+    max_bridge_frames = max(2, int(round(0.32 * clip.meta.fps)))
+    for row in known.itertuples():
+        f = int(row.frame)
+        tid = int(row.owner_track_id)
+        role = str(row.owner_role)
+        xy = frame_lookup.get((f, tid))
+        if xy is None:
+            continue
+        if (
+            cur is not None
+            and cur["track_id"] == tid
+            and cur["role"] == role
+            and (f - cur["end_frame"]) <= max_bridge_frames
+        ):
+            cur["end_frame"] = f
+            cur["end_xy"] = xy
+            cur["touch_frames"] += 1
+        else:
+            if cur is not None:
+                spells.append(cur)
+            cur = {
+                "track_id": tid,
+                "role": role,
+                "start_frame": f,
+                "end_frame": f,
+                "start_xy": xy,
+                "end_xy": xy,
+                "touch_frames": 1,
+            }
+    if cur is not None:
+        spells.append(cur)
+    return spells
+
+
+def _infer_formation_and_roles(
+    player_centroids: dict[int, tuple[str, float, float]],
+    directions: dict[str, int],
+    length: float,
+    width: float,
+) -> tuple[dict[str, str], dict[int, str]]:
+    """Infer tactical positions (GK/DF/MF/FW) and team formation strings."""
+    roles_out: dict[int, str] = {}
+    formations: dict[str, str] = {"home": "N/A", "away": "N/A"}
+
+    for team in ("home", "away"):
+        sign = directions[team]
+        members = [
+            (tid, sign * x, sign * y)
+            for tid, (r, x, y) in player_centroids.items()
+            if r == team
+        ]
+        if not members:
+            continue
+        members.sort(key=lambda item: item[1])  # deepest to highest
+
+        gk_id = None
+        outfield = members
+        deepest_tid, deepest_ax, deepest_ay = members[0]
+        if deepest_ax <= -length / 2 + 20.0 and abs(deepest_ay) <= 18.0 and (
+            len(members) == 1 or members[1][1] - deepest_ax >= 3.5
+        ):
+            gk_id = deepest_tid
+            roles_out[gk_id] = "GK"
+            outfield = members[1:]
+
+        if not outfield:
+            formations[team] = "GK only"
+            continue
+
+        xs = np.array([m[1] for m in outfield], dtype=float)
+        x_min, x_max = float(xs.min()), float(xs.max())
+        span = max(1.0, x_max - x_min)
+
+        def lateral_role(ay_val: float, line_tag: str) -> str:
+            # Note: after multiplying y by attack_sign, negative y is Left flank when sign=+1
+            # (since top/far is -y and attacking +x means left wing is -y).
+            if line_tag == "DF":
+                if ay_val < -width * 0.16:
+                    return "LB"
+                if ay_val > width * 0.16:
+                    return "RB"
+                return "CB"
+            if line_tag == "MF":
+                if ay_val < -width * 0.20:
+                    return "LM"
+                if ay_val > width * 0.20:
+                    return "RM"
+                return "CM"
+            if ay_val < -width * 0.18:
+                return "LW"
+            if ay_val > width * 0.18:
+                return "RW"
+            return "ST"
+
+        if len(outfield) < 6 or span < 8.0:
+            for tid, ax_val, ay_val in outfield:
+                rel = (ax_val - x_min) / span if span >= 4.0 else 0.5
+                tag = "DF" if rel < 0.34 else ("MF" if rel < 0.70 else "FW")
+                roles_out[tid] = lateral_role(ay_val, tag)
+            formations[team] = f"Partial ({len(members)} visible)"
+            continue
+
+        # Partition outfielders into 3 tactical lines (DF - MF - FW) via optimal 1D splits.
+        n_out = len(outfield)
+        best_split = (max(1, round(n_out * 0.4)), max(2, round(n_out * 0.75)))
+        best_sse = float("inf")
+        for i in range(2, max(3, n_out - 2)):
+            for j in range(i + 1, max(i + 2, n_out)):
+                if j >= n_out:
+                    continue
+                g1, g2, g3 = xs[:i], xs[i:j], xs[j:]
+                if len(g1) == 0 or len(g2) == 0 or len(g3) == 0:
+                    continue
+                sse = (
+                    float(np.sum((g1 - g1.mean()) ** 2))
+                    + float(np.sum((g2 - g2.mean()) ** 2))
+                    + float(np.sum((g3 - g3.mean()) ** 2))
+                )
+                if sse < best_sse:
+                    best_sse = sse
+                    best_split = (i, j)
+
+        i_sp, j_sp = best_split
+        for idx, (tid, _, ay_val) in enumerate(outfield):
+            tag = "DF" if idx < i_sp else ("MF" if idx < j_sp else "FW")
+            roles_out[tid] = lateral_role(ay_val, tag)
+        d_cnt, m_cnt, f_cnt = i_sp, j_sp - i_sp, n_out - j_sp
+        suffix = "" if n_out >= 9 else f" ({len(members)} vis)"
+        formations[team] = f"{d_cnt}-{m_cnt}-{f_cnt}{suffix}"
+
+    return formations, roles_out
+
+
+def full_analytics(clip: Clip) -> dict:
+    """Compute complete SofaScore / FotMob Pro match & player analytics bundle."""
+    fps = clip.meta.fps
+    n_frames = clip.meta.n_frames
+    duration_s = n_frames / fps if fps > 0 else 0.0
+    length, width = clip.meta.pitch_length, clip.meta.pitch_width
+    directions, direction_source = _effective_directions(clip)
+    cam_diag = _camera_diagnostics(clip)
+
+    usable_arr = np.fromiter((clip.usable(f) for f in range(n_frames)), bool)
+    usable_count = int(usable_arr.sum())
+    usable_duration_s = usable_count / fps if fps > 0 else 0.0
+
+    obs = clip.frames.loc[clip.frames.observed & usable_arr[clip.frames.frame.to_numpy()]].copy()
+    players_obs = obs.loc[obs.role.isin(["home", "away"])].copy()
+    balls_obs = obs.loc[obs.role == "ball"].sort_values("frame").drop_duplicates("frame").copy()
+
+    frame_lookup = {
+        (int(r.frame), int(r.track_id)): (float(r.x), float(r.y))
+        for r in players_obs.itertuples()
+    }
+    team_points_by_frame: dict[tuple[int, str], np.ndarray] = {
+        (int(f), str(role)): grp[["x", "y"]].to_numpy(dtype=float)
+        for (f, role), grp in players_obs.groupby(["frame", "role"], sort=False)
+    }
+    ball_by_frame = {
+        int(r.frame): (float(r.x), float(r.y)) for r in balls_obs.itertuples()
+    }
+
+    owners = possession(clip)
+    spells = _detect_possession_spells(clip, owners, frame_lookup)
+
+    # Ball speed series for release/shot detection.
+    ball_speed_by_frame: dict[int, tuple[float, float, float]] = {}
+    if len(balls_obs) >= 2:
+        bf = balls_obs.frame.to_numpy(dtype=int)
+        bxy = balls_obs[["x", "y"]].to_numpy(dtype=float)
+        for idx in range(len(bf) - 1):
+            df_gap = bf[idx + 1] - bf[idx]
+            if 1 <= df_gap <= max(3, int(round(0.2 * fps))):
+                dt = df_gap / fps
+                vx = (bxy[idx + 1, 0] - bxy[idx, 0]) / dt
+                vy = (bxy[idx + 1, 1] - bxy[idx, 1]) / dt
+                spd = math.hypot(vx, vy)
+                if spd <= 42.0:
+                    ball_speed_by_frame[int(bf[idx])] = (spd, vx, vy)
+
+    # Initialize per-player and per-team accumulators.
+    track_roles = (
+        clip.frames.loc[clip.frames.role.isin(["home", "away"])]
+        .drop_duplicates("track_id")
+        .set_index("track_id")
+        .role.to_dict()
+    )
+    p_stats: dict[int, dict] = {}
+    for tid, r_str in track_roles.items():
+        p_stats[int(tid)] = {
+            "track_id": int(tid),
+            "team": str(r_str),
+            "touches": 0,
+            "possession_s": 0.0,
+            "passes_completed": 0,
+            "passes_attempted": 0,
+            "progressive_passes": 0,
+            "line_breaking_passes": 0,
+            "key_passes": 0,
+            "switches_of_play": 0,
+            "crosses": 0,
+            "deep_completions": 0,
+            "pass_xt": 0.0,
+            "carries": 0,
+            "progressive_carries": 0,
+            "carry_distance_m": 0.0,
+            "carry_xt": 0.0,
+            "shots": 0,
+            "xg": 0.0,
+            "box_touches": 0,
+            "final_third_touches": 0,
+            "interceptions": 0,
+            "recoveries": 0,
+            "high_recoveries": 0,
+            "counterpress_recoveries": 0,
+            "pressing_actions": 0,
+            "duels_won": 0,
+            "duels_lost": 0,
+            "turnovers": 0,
+        }
+
+    xt_grid_team = {
+        "home": np.zeros((8, 12), dtype=float),
+        "away": np.zeros((8, 12), dtype=float),
+    }
+    pass_events = []
+    carry_events = []
+    recovery_events = []
+    shot_events = []
+
+    last_loss_by_team: dict[str, int] = {}
+
+    # 1. Process Carries & Touches from spells.
+    for sp in spells:
+        tid, role = sp["track_id"], sp["role"]
+        if tid not in p_stats:
+            continue
+        ps = p_stats[tid]
+        sign = directions[role]
+        ps["touches"] += 1
+        ps["possession_s"] += (sp["end_frame"] - sp["start_frame"] + 1) / fps
+
+        sx, sy = sp["start_xy"]
+        ex, ey = sp["end_xy"]
+        if sign * sx >= length / 6.0 or sign * ex >= length / 6.0:
+            ps["final_third_touches"] += 1
+        if (sign * sx >= length / 2.0 - 16.5 and abs(sy) <= 20.16) or (
+            sign * ex >= length / 2.0 - 16.5 and abs(ey) <= 20.16
+        ):
+            ps["box_touches"] += 1
+
+        disp = math.hypot(ex - sx, ey - sy)
+        dur_s = (sp["end_frame"] - sp["start_frame"]) / fps if fps > 0 else 0.0
+        if disp >= 3.0 or dur_s >= 0.45:
+            ps["carries"] += 1
+            ps["carry_distance_m"] += disp
+            goal_pt = (sign * length / 2.0, 0.0)
+            d_before = math.hypot(goal_pt[0] - sx, goal_pt[1] - sy)
+            d_after = math.hypot(goal_pt[0] - ex, goal_pt[1] - ey)
+            prog_gain = d_before - d_after
+            entered_box = (
+                not (sign * sx >= length / 2.0 - 16.5 and abs(sy) <= 20.16)
+                and (sign * ex >= length / 2.0 - 16.5 and abs(ey) <= 20.16)
+            )
+            is_prog = (prog_gain >= 5.0 and sign * ex > -length * 0.1) or entered_box
+            if is_prog:
+                ps["progressive_carries"] += 1
+            dxt = max(
+                0.0,
+                xt_value(ex, ey, sign, length, width)
+                - xt_value(sx, sy, sign, length, width),
+            )
+            ps["carry_xt"] += dxt
+            r_cell, c_cell = _xt_cell(ex, ey, sign, length, width)
+            xt_grid_team[role][r_cell, c_cell] += dxt
+            carry_events.append(
+                {
+                    "team": role,
+                    "track_id": tid,
+                    "start_frame": sp["start_frame"],
+                    "end_frame": sp["end_frame"],
+                    "t_s": round(sp["start_frame"] / fps, 2),
+                    "start_xy": [round(sx, 2), round(sy, 2)],
+                    "end_xy": [round(ex, 2), round(ey, 2)],
+                    "distance_m": round(disp, 2),
+                    "progressive": bool(is_prog),
+                    "into_final_third": bool(
+                        sign * sx < length / 6.0 <= sign * ex
+                    ),
+                    "into_box": bool(entered_box),
+                    "xt": round(dxt, 4),
+                }
+            )
+
+    # 2. Process Pass transitions, Turnovers, Interceptions & Recoveries between spells.
+    max_pass_gap_s = 4.5
+    for idx in range(len(spells) - 1):
+        a, b = spells[idx], spells[idx + 1]
+        gap_s = (b["start_frame"] - a["end_frame"]) / fps if fps > 0 else 99.0
+        sx, sy = a["end_xy"]
+        ex, ey = b["start_xy"]
+        dist = math.hypot(ex - sx, ey - sy)
+        role_a = a["role"]
+        sign_a = directions[role_a]
+        opp_role = "away" if role_a == "home" else "home"
+
+        if a["role"] == b["role"] and a["track_id"] != b["track_id"] and gap_s <= max_pass_gap_s:
+            # Completed Pass!
+            pa = p_stats.get(a["track_id"])
+            if pa:
+                pa["passes_attempted"] += 1
+                pa["passes_completed"] += 1
+
+            goal_pt = (sign_a * length / 2.0, 0.0)
+            d_before = math.hypot(goal_pt[0] - sx, goal_pt[1] - sy)
+            d_after = math.hypot(goal_pt[0] - ex, goal_pt[1] - ey)
+            prog_gain = d_before - d_after
+            started_in_box = sign_a * sx >= length / 2.0 - 16.5 and abs(sy) <= 20.16
+            ended_in_box = sign_a * ex >= length / 2.0 - 16.5 and abs(ey) <= 20.16
+            into_box = (not started_in_box) and ended_in_box
+            into_final_third = sign_a * sx < length / 6.0 <= sign_a * ex
+            is_prog = (
+                prog_gain >= 10.0
+                or (sign_a * sx >= 0 and prog_gain >= 7.0)
+                or into_box
+            )
+
+            # Check opponents bypassed along attacking axis for Line-Breaking Pass.
+            opp_pts = team_points_by_frame.get((a["end_frame"], opp_role), np.empty((0, 2)))
+            bypassed = 0
+            through_ball = False
+            if len(opp_pts) > 0 and sign_a * (ex - sx) > 3.0:
+                opp_ax = sign_a * opp_pts[:, 0]
+                start_ax, end_ax = sign_a * sx, sign_a * ex
+                bypassed = int(np.sum((opp_ax > start_ax + 0.5) & (opp_ax < end_ax - 0.5)))
+                if len(opp_pts) >= 4:
+                    sorted_opp = np.sort(opp_ax)
+                    def_line_ax = sorted_opp[-2]  # last outfield defender (excluding keeper)
+                    through_ball = start_ax < def_line_ax - 0.5 and end_ax >= def_line_ax
+            is_line_breaking = bypassed >= 2 or through_ball
+            is_switch = abs(ey - sy) >= 35.0
+            is_cross = (
+                sign_a * sx >= length / 6.0
+                and abs(sy) >= 18.0
+                and ended_in_box
+            )
+            is_deep = (not is_cross) and d_after <= 20.0
+            dx_att = sign_a * (ex - sx)
+            direction = (
+                "forward" if dx_att > 2.5 else ("backward" if dx_att < -2.5 else "lateral")
+            )
+            len_bucket = "short" if dist < 15.0 else ("medium" if dist < 30.0 else "long")
+            dxt = max(
+                0.0,
+                xt_value(ex, ey, sign_a, length, width)
+                - xt_value(sx, sy, sign_a, length, width),
+            )
+            r_cell, c_cell = _xt_cell(ex, ey, sign_a, length, width)
+            xt_grid_team[role_a][r_cell, c_cell] += dxt
+
+            if pa:
+                if is_prog:
+                    pa["progressive_passes"] += 1
+                if is_line_breaking:
+                    pa["line_breaking_passes"] += 1
+                if is_switch:
+                    pa["switches_of_play"] += 1
+                if is_cross:
+                    pa["crosses"] += 1
+                if is_deep:
+                    pa["deep_completions"] += 1
+                pa["pass_xt"] += dxt
+
+            pass_events.append(
+                {
+                    "team": role_a,
+                    "passer_id": a["track_id"],
+                    "receiver_id": b["track_id"],
+                    "completed": True,
+                    "frame": a["end_frame"],
+                    "receive_frame": b["start_frame"],
+                    "t_s": round(a["end_frame"] / fps, 2),
+                    "start_xy": [round(sx, 2), round(sy, 2)],
+                    "end_xy": [round(ex, 2), round(ey, 2)],
+                    "length_m": round(dist, 2),
+                    "length_bucket": len_bucket,
+                    "direction": direction,
+                    "progressive": bool(is_prog),
+                    "line_breaking": bool(is_line_breaking),
+                    "through_ball": bool(through_ball),
+                    "switch_of_play": bool(is_switch),
+                    "cross": bool(is_cross),
+                    "deep_completion": bool(is_deep),
+                    "into_final_third": bool(into_final_third),
+                    "into_box": bool(into_box),
+                    "key_pass": False,
+                    "xt": round(dxt, 4),
+                }
+            )
+        elif a["role"] != b["role"]:
+            # Possession turnover -> Recovery for team B!
+            last_loss_by_team[role_a] = a["end_frame"]
+            pa = p_stats.get(a["track_id"])
+            pb = p_stats.get(b["track_id"])
+            if pa:
+                pa["turnovers"] += 1
+
+            # Check if A released a pass that B intercepted, vs close-range dispossession.
+            rel_speeds = [
+                ball_speed_by_frame[f][0]
+                for f in range(max(0, a["end_frame"] - 2), min(n_frames, a["end_frame"] + 4))
+                if f in ball_speed_by_frame
+            ]
+            peak_rel = max(rel_speeds, default=0.0)
+            is_intercepted_pass = dist >= 3.8 and gap_s <= max_pass_gap_s and peak_rel >= 4.5
+            if is_intercepted_pass:
+                if pa:
+                    pa["passes_attempted"] += 1
+                if pb:
+                    pb["interceptions"] += 1
+                dx_att = sign_a * (ex - sx)
+                direction = (
+                    "forward" if dx_att > 2.5 else ("backward" if dx_att < -2.5 else "lateral")
+                )
+                len_bucket = "short" if dist < 15.0 else ("medium" if dist < 30.0 else "long")
+                pass_events.append(
+                    {
+                        "team": role_a,
+                        "passer_id": a["track_id"],
+                        "receiver_id": None,
+                        "intercepted_by": b["track_id"],
+                        "completed": False,
+                        "frame": a["end_frame"],
+                        "receive_frame": b["start_frame"],
+                        "t_s": round(a["end_frame"] / fps, 2),
+                        "start_xy": [round(sx, 2), round(sy, 2)],
+                        "end_xy": [round(ex, 2), round(ey, 2)],
+                        "length_m": round(dist, 2),
+                        "length_bucket": len_bucket,
+                        "direction": direction,
+                        "progressive": False,
+                        "line_breaking": False,
+                        "through_ball": False,
+                        "switch_of_play": bool(abs(ey - sy) >= 35.0),
+                        "cross": False,
+                        "deep_completion": False,
+                        "into_final_third": False,
+                        "into_box": False,
+                        "key_pass": False,
+                        "xt": 0.0,
+                    }
+                )
+
+            sign_b = directions[b["role"]]
+            goal_b_dist = math.hypot(sign_b * length / 2.0 - ex, ey)
+            is_high_rec = goal_b_dist <= 40.0
+            prev_loss = last_loss_by_team.get(b["role"])
+            is_counterpress = (
+                prev_loss is not None and 0 < (b["start_frame"] - prev_loss) / fps <= 5.0
+            )
+            if pb:
+                pb["recoveries"] += 1
+                if is_high_rec:
+                    pb["high_recoveries"] += 1
+                if is_counterpress:
+                    pb["counterpress_recoveries"] += 1
+            recovery_events.append(
+                {
+                    "team": b["role"],
+                    "track_id": b["track_id"],
+                    "frame": b["start_frame"],
+                    "t_s": round(b["start_frame"] / fps, 2),
+                    "xy": [round(ex, 2), round(ey, 2)],
+                    "height_m": round(sign_b * ex + length / 2.0, 2),
+                    "high_recovery": bool(is_high_rec),
+                    "counterpress": bool(is_counterpress),
+                    "interception": bool(is_intercepted_pass),
+                }
+            )
+
+    # 3. Detect Shot Attempts / Goal-Mouth Danger & assign Key Passes.
+    last_shot_frame = -9999
+    cooldown_frames = max(4, int(round(1.5 * fps)))
+    for sp in spells:
+        role = sp["role"]
+        sign = directions[role]
+        opp_role = "away" if role == "home" else "home"
+        f_rel = sp["end_frame"]
+        if f_rel - last_shot_frame < cooldown_frames:
+            continue
+        sx, sy = sp["end_xy"]
+        goal_x = sign * (length / 2.0)
+        dist_goal = math.hypot(goal_x - sx, sy)
+        if dist_goal > 34.0:
+            continue
+
+        # Check ball velocity vector in release window [f_rel - 1 .. f_rel + 4].
+        best_burst = None
+        for f_chk in range(max(0, f_rel - 1), min(n_frames, f_rel + 5)):
+            if f_chk not in ball_speed_by_frame or f_chk not in ball_by_frame:
+                continue
+            spd, vx, vy = ball_speed_by_frame[f_chk]
+            bx, by = ball_by_frame[f_chk]
+            if spd >= 11.5 and sign * vx > 5.0:
+                t_to_goal = (goal_x - bx) / vx if abs(vx) > 1e-5 else 999.0
+                if 0.0 <= t_to_goal <= 3.2:
+                    y_at_goal = by + vy * t_to_goal
+                    if abs(y_at_goal) <= 7.5:
+                        if best_burst is None or spd > best_burst[0]:
+                            best_burst = (spd, bx, by, y_at_goal, f_chk)
+
+        if best_burst is not None:
+            spd, bx, by, y_goal, f_shot = best_burst
+            opp_pts = team_points_by_frame.get((f_shot, opp_role), np.empty((0, 2)))
+            xg_val, s_dist, s_ang, n_blk = _shot_xg(bx, by, sign, opp_pts, length)
+            on_target = abs(y_goal) <= 3.75
+            ps = p_stats.get(sp["track_id"])
+            if ps:
+                ps["shots"] += 1
+                ps["xg"] += xg_val
+
+            # Check for Key Pass feeding this shooter within 5s.
+            kp_passer = None
+            for pev in reversed(pass_events):
+                if (
+                    pev["completed"]
+                    and pev["team"] == role
+                    and pev["receiver_id"] == sp["track_id"]
+                    and 0 <= (f_shot - pev["receive_frame"]) / fps <= 5.0
+                ):
+                    pev["key_pass"] = True
+                    kp_passer = pev["passer_id"]
+                    if kp_passer in p_stats:
+                        p_stats[kp_passer]["key_passes"] += 1
+                    break
+
+            shot_events.append(
+                {
+                    "team": role,
+                    "shooter_id": sp["track_id"],
+                    "assisted_by": kp_passer,
+                    "frame": f_shot,
+                    "t_s": round(f_shot / fps, 2),
+                    "xy": [round(bx, 2), round(by, 2)],
+                    "target_y_m": round(y_goal, 2),
+                    "on_target_trajectory": bool(on_target),
+                    "ball_speed_kmh": round(spd * 3.6, 1),
+                    "distance_m": s_dist,
+                    "goal_angle_deg": s_ang,
+                    "blockers_in_cone": n_blk,
+                    "xg": round(xg_val, 3),
+                }
+            )
+            last_shot_frame = f_shot
+
+    # 4. Pressing Events & 1v1 Proximity Duels.
+    duel_events = []
+    pressing_counts = {"home": 0, "away": 0}
+    last_duel_frame = -9999
+    duel_cooldown = max(3, int(round(1.2 * fps)))
+    press_active_pairs: dict[tuple[int, int], int] = {}
+
+    owner_id_arr = owners.owner_track_id.to_numpy()
+    owner_role_arr = owners.owner_role.to_numpy()
+
+    for f in range(n_frames):
+        if not usable_arr[f] or f not in ball_by_frame:
+            continue
+        bx, by = ball_by_frame[f]
+        p_home = team_points_by_frame.get((f, "home"), np.empty((0, 2)))
+        p_away = team_points_by_frame.get((f, "away"), np.empty((0, 2)))
+
+        # Pressing check against active ball owner.
+        o_role = owner_role_arr[f]
+        o_tid = owner_id_arr[f]
+        if pd.notna(o_role) and pd.notna(o_tid):
+            carrier_role = str(o_role)
+            carrier_tid = int(o_tid)
+            def_role = "away" if carrier_role == "home" else "home"
+            c_xy = frame_lookup.get((f, carrier_tid))
+            if c_xy is not None:
+                sub_defs = players_obs.loc[
+                    (players_obs.frame == f) & (players_obs.role == def_role)
+                ]
+                for d_row in sub_defs.itertuples():
+                    d_now = math.hypot(float(d_row.x) - c_xy[0], float(d_row.y) - c_xy[1])
+                    if d_now <= 3.0:
+                        prev_xy = frame_lookup.get((f - 1, int(d_row.track_id)))
+                        prev_c = frame_lookup.get((f - 1, carrier_tid))
+                        closing = (
+                            (math.hypot(prev_xy[0] - prev_c[0], prev_xy[1] - prev_c[1]) - d_now) * fps
+                            if (prev_xy is not None and prev_c is not None)
+                            else 0.0
+                        )
+                        pair_key = (int(d_row.track_id), carrier_tid)
+                        if closing >= 1.5 and (
+                            f - press_active_pairs.get(pair_key, -9999)
+                        ) >= duel_cooldown:
+                            press_active_pairs[pair_key] = f
+                            pressing_counts[def_role] += 1
+                            if int(d_row.track_id) in p_stats:
+                                p_stats[int(d_row.track_id)]["pressing_actions"] += 1
+
+        # 1v1 Proximity Duel check (both teams simultaneously within 2.2m of ball).
+        if (
+            f - last_duel_frame >= duel_cooldown
+            and len(p_home) > 0
+            and len(p_away) > 0
+        ):
+            dh = np.linalg.norm(p_home - [bx, by], axis=1)
+            da = np.linalg.norm(p_away - [bx, by], axis=1)
+            if dh.min() <= 2.2 and da.min() <= 2.2:
+                sub_h = players_obs.loc[
+                    (players_obs.frame == f) & (players_obs.role == "home")
+                ]
+                sub_a = players_obs.loc[
+                    (players_obs.frame == f) & (players_obs.role == "away")
+                ]
+                h_tid = int(sub_h.iloc[int(np.argmin(dh))].track_id)
+                a_tid = int(sub_a.iloc[int(np.argmin(da))].track_id)
+                lookahead = owners.iloc[
+                    f + 1 : min(n_frames, f + 1 + max(3, int(round(2.0 * fps))))
+                ].owner_role.dropna()
+                if not lookahead.empty:
+                    win_role = str(lookahead.value_counts().index[0])
+                    win_id = h_tid if win_role == "home" else a_tid
+                    lose_id = a_tid if win_role == "home" else h_tid
+                    if win_id in p_stats:
+                        p_stats[win_id]["duels_won"] += 1
+                    if lose_id in p_stats:
+                        p_stats[lose_id]["duels_lost"] += 1
+                    duel_events.append(
+                        {
+                            "frame": f,
+                            "t_s": round(f / fps, 2),
+                            "xy": [round(bx, 2), round(by, 2)],
+                            "home_track_id": h_tid,
+                            "away_track_id": a_tid,
+                            "winner_team": win_role,
+                            "winner_track_id": win_id,
+                        }
+                    )
+                    last_duel_frame = f
+
+    # 5. Physical Performance: 5 FIFA Speed Zones + High-Intensity Accelerations/Decelerations.
+    kinetics = track_kinematics(clip)
+    sm_speed = smoothed_speed(clip)
+    sprint_df = sprints(clip)
+    sprint_counts = sprint_df.groupby("track_id").size().to_dict() if not sprint_df.empty else {}
+
+    dt_frame = 1.0 / fps if fps > 0 else 0.0
+    physical_by_track: dict[int, dict] = {}
+    accel_step = max(1, int(round(0.25 * fps)))
+    min_burst_frames = max(2, int(round(0.25 * fps)))
+
+    for tid in p_stats:
+        physical_by_track[tid] = {
+            "distance_m": 0.0,
+            "meters_per_min": 0.0,
+            "top_speed_kmh": 0.0,
+            "mean_speed_kmh": 0.0,
+            "sprints": int(sprint_counts.get(tid, 0)),
+            "accelerations_high": 0,
+            "decelerations_high": 0,
+            "peak_accel_mps2": 0.0,
+            "zones_distance_m": {
+                "walking_0_7_kmh": 0.0,
+                "jogging_7_14_kmh": 0.0,
+                "running_14_19_8_kmh": 0.0,
+                "hsr_19_8_25_2_kmh": 0.0,
+                "sprinting_25_2_plus_kmh": 0.0,
+            },
+            "hsr_plus_sprint_m": 0.0,
+        }
+
+    for tid, grp in kinetics.groupby("track_id", sort=False):
+        tid_int = int(tid)
+        if tid_int not in physical_by_track:
+            continue
+        dist_total = float(grp.cum_distance_m.max()) if not grp.empty else 0.0
+        obs_f = int((players_obs.track_id == tid_int).sum())
+        obs_min = (obs_f / fps) / 60.0 if fps > 0 else 0.0
+        physical_by_track[tid_int]["distance_m"] = round(dist_total, 1)
+        physical_by_track[tid_int]["meters_per_min"] = (
+            round(dist_total / obs_min, 1) if obs_min >= 0.05 else 0.0
+        )
+
+    for tid, grp in sm_speed.groupby("track_id", sort=False):
+        tid_int = int(tid)
+        if tid_int not in physical_by_track:
+            continue
+        grp = grp.sort_values("frame")
+        sp_mps = grp.speed_mps.to_numpy(dtype=float)
+        frames_t = grp.frame.to_numpy(dtype=int)
+        valid_sp = sp_mps[np.isfinite(sp_mps)]
+        if len(valid_sp) == 0:
+            continue
+        sp_kmh = valid_sp * 3.6
+        physical_by_track[tid_int]["top_speed_kmh"] = round(float(sp_kmh.max()), 1)
+        physical_by_track[tid_int]["mean_speed_kmh"] = round(float(sp_kmh.mean()), 1)
+
+        # FIFA Speed Zone distances (using v * dt per valid smoothed sample).
+        z = physical_by_track[tid_int]["zones_distance_m"]
+        d_samples = valid_sp * dt_frame
+        z["walking_0_7_kmh"] = round(float(d_samples[sp_kmh < 7.0].sum()), 1)
+        z["jogging_7_14_kmh"] = round(
+            float(d_samples[(sp_kmh >= 7.0) & (sp_kmh < 14.0)].sum()), 1
+        )
+        z["running_14_19_8_kmh"] = round(
+            float(d_samples[(sp_kmh >= 14.0) & (sp_kmh < 19.8)].sum()), 1
+        )
+        z["hsr_19_8_25_2_kmh"] = round(
+            float(d_samples[(sp_kmh >= 19.8) & (sp_kmh < 25.2)].sum()), 1
+        )
+        z["sprinting_25_2_plus_kmh"] = round(float(d_samples[sp_kmh >= 25.2].sum()), 1)
+        physical_by_track[tid_int]["hsr_plus_sprint_m"] = round(
+            z["hsr_19_8_25_2_kmh"] + z["sprinting_25_2_plus_kmh"], 1
+        )
+
+        # Centred accelerations / decelerations.
+        if len(sp_mps) > 2 * accel_step:
+            dv = sp_mps[2 * accel_step :] - sp_mps[: -2 * accel_step]
+            df_span = frames_t[2 * accel_step :] - frames_t[: -2 * accel_step]
+            ok = np.isfinite(dv) & (df_span == 2 * accel_step)
+            acc = np.where(ok, dv / ((2 * accel_step) * dt_frame), np.nan)
+            acc = np.where(np.abs(acc) <= 8.5, acc, np.nan)
+            finite_acc = acc[np.isfinite(acc)]
+            if len(finite_acc):
+                physical_by_track[tid_int]["peak_accel_mps2"] = round(
+                    float(np.max(np.abs(finite_acc))), 2
+                )
+
+                def count_bursts(cond_arr: np.ndarray) -> int:
+                    bursts, run_len = 0, 0
+                    for flag in cond_arr:
+                        if flag:
+                            run_len += 1
+                        else:
+                            if run_len >= min_burst_frames:
+                                bursts += 1
+                            run_len = 0
+                    if run_len >= min_burst_frames:
+                        bursts += 1
+                    return bursts
+
+                physical_by_track[tid_int]["accelerations_high"] = count_bursts(
+                    np.isfinite(acc) & (acc >= 2.5)
+                )
+                physical_by_track[tid_int]["decelerations_high"] = count_bursts(
+                    np.isfinite(acc) & (acc <= -2.5)
+                )
+
+    # 6. Team Territory, Field Tilt, Pitch Thirds, Flanks, Block Height & PPDA.
+    pos_series = position_series(clip)
+    territory = {"home": {}, "away": {}}
+
+    # Ball pitch-thirds distribution (overall match tilt).
+    ball_thirds = {"home_def": 0, "middle": 0, "away_def": 0}
+    if not balls_obs.empty:
+        h_sign = directions["home"]
+        bx_att = h_sign * balls_obs.x.to_numpy(dtype=float)
+        ball_thirds = {
+            "home_defensive_third_pct": round(float((bx_att < -length / 6.0).mean() * 100.0), 1),
+            "middle_third_pct": round(
+                float(((bx_att >= -length / 6.0) & (bx_att <= length / 6.0)).mean() * 100.0), 1
+            ),
+            "home_attacking_third_pct": round(float((bx_att > length / 6.0).mean() * 100.0), 1),
+        }
+
+    ft_touches_home = sum(
+        ps["final_third_touches"] for ps in p_stats.values() if ps["team"] == "home"
+    )
+    ft_touches_away = sum(
+        ps["final_third_touches"] for ps in p_stats.values() if ps["team"] == "away"
+    )
+    ft_total = ft_touches_home + ft_touches_away
+    field_tilt = {
+        "home": round(100.0 * ft_touches_home / ft_total, 1) if ft_total else 50.0,
+        "away": round(100.0 * ft_touches_away / ft_total, 1) if ft_total else 50.0,
+    }
+
+    # Attack flanks (Left / Centre / Right in attacking third).
+    attack_flanks = {"home": {"left_pct": 0.0, "centre_pct": 0.0, "right_pct": 0.0}, "away": {"left_pct": 0.0, "centre_pct": 0.0, "right_pct": 0.0}}
+    for team in ("home", "away"):
+        sign = directions[team]
+        att_pts = []
+        for sp in spells:
+            if sp["role"] == team:
+                for xy in (sp["start_xy"], sp["end_xy"]):
+                    if sign * xy[0] >= length / 6.0:
+                        att_pts.append(sign * xy[1])
+        if att_pts:
+            arr_y = np.asarray(att_pts, dtype=float)
+            attack_flanks[team] = {
+                "left_pct": round(float((arr_y < -width / 6.0).mean() * 100.0), 1),
+                "centre_pct": round(
+                    float(((arr_y >= -width / 6.0) & (arr_y <= width / 6.0)).mean() * 100.0), 1
+                ),
+                "right_pct": round(float((arr_y > width / 6.0).mean() * 100.0), 1),
+            }
+
+    # 7. Player Centroids, Tactical Roles, Formations & SofaScore/FotMob 3.0-10.0 Ratings.
+    player_centroids: dict[int, tuple[str, float, float]] = {}
+    for tid, grp in players_obs.groupby("track_id", sort=False):
+        tid_int = int(tid)
+        if tid_int in p_stats:
+            player_centroids[tid_int] = (
+                p_stats[tid_int]["team"],
+                float(grp.x.mean()),
+                float(grp.y.mean()),
+            )
+
+    formations, tactical_roles = _infer_formation_and_roles(
+        player_centroids, directions, length, width
+    )
+
+    players_report = []
+    mvp_player = None
+    scale_dur = max(1.0, usable_duration_s / 60.0)
+
+    for tid, ps in sorted(p_stats.items()):
+        phys = physical_by_track[tid]
+        obs_frames = int((players_obs.track_id == tid).sum())
+        if obs_frames == 0:
+            continue
+        team = ps["team"]
+        role_code = tactical_roles.get(tid, "MF")
+        p_att = ps["passes_attempted"]
+        p_cmp = ps["passes_completed"]
+        p_acc = round(100.0 * p_cmp / p_att, 1) if p_att > 0 else None
+
+        # SofaScore / FotMob-inspired multi-pillar player rating [3.0 .. 10.0], baseline 6.5.
+        att_bonus = (
+            2.4 * ps["xg"]
+            + 0.45 * ps["shots"]
+            + 0.55 * ps["key_passes"]
+            + 0.14 * ps["box_touches"]
+            + 4.5 * ps["carry_xt"]
+        )
+        pass_bonus = (
+            0.09 * p_cmp
+            + 0.22 * ps["progressive_passes"]
+            + 0.28 * ps["line_breaking_passes"]
+            + 0.20 * ps["deep_completions"]
+            + 0.15 * ps["switches_of_play"]
+            + 5.0 * ps["pass_xt"]
+            + 0.16 * ps["progressive_carries"]
+        )
+        def_bonus = (
+            0.26 * ps["interceptions"]
+            + 0.18 * ps["recoveries"]
+            + 0.18 * ps["high_recoveries"]
+            + 0.22 * ps["counterpress_recoveries"]
+            + 0.24 * ps["duels_won"]
+            + 0.10 * ps["pressing_actions"]
+        )
+        phys_bonus = min(
+            0.45,
+            0.08 * phys["sprints"]
+            + 0.04 * (phys["accelerations_high"] + phys["decelerations_high"])
+            + 0.002 * (phys["hsr_plus_sprint_m"] / scale_dur),
+        )
+        negatives = (
+            0.20 * ps["turnovers"]
+            + 0.16 * (p_att - p_cmp)
+            + 0.15 * ps["duels_lost"]
+        )
+
+        # Smooth saturation around 6.5 so short clips & full matches both produce natural 5.4-9.6 ratings.
+        net = att_bonus + pass_bonus + def_bonus + phys_bonus - negatives
+        rating = 6.5 + 3.1 * math.tanh(net / (2.4 + 0.35 * scale_dur))
+        rating = round(float(np.clip(rating, 3.0, 10.0)), 1)
+
+        _, cx, cy = player_centroids.get(tid, (team, 0.0, 0.0))
+        entry = {
+            **ps,
+            "tactical_role": role_code,
+            "observed_frames": obs_frames,
+            "observed_seconds": round(obs_frames / fps, 1),
+            "avg_xy": [round(cx, 2), round(cy, 2)],
+            "pass_accuracy_pct": p_acc,
+            "pass_xt": round(ps["pass_xt"], 4),
+            "carry_xt": round(ps["carry_xt"], 4),
+            "total_xt": round(ps["pass_xt"] + ps["carry_xt"], 4),
+            "carry_distance_m": round(ps["carry_distance_m"], 1),
+            "possession_s": round(ps["possession_s"], 1),
+            "xg": round(ps["xg"], 3),
+            "physical": phys,
+            "rating": rating,
+            "rating_breakdown": {
+                "base": 6.5,
+                "attacking": round(att_bonus, 2),
+                "progression": round(pass_bonus, 2),
+                "defending": round(def_bonus, 2),
+                "athletic": round(phys_bonus, 2),
+                "penalties": round(-negatives, 2),
+            },
+        }
+        players_report.append(entry)
+        if mvp_player is None or (
+            entry["rating"],
+            entry["total_xt"] + entry["xg"],
+            entry["touches"],
+        ) > (
+            mvp_player["rating"],
+            mvp_player["total_xt"] + mvp_player["xg"],
+            mvp_player["touches"],
+        ):
+            mvp_player = entry
+
+    players_report.sort(key=lambda item: (-item["rating"], -item["total_xt"], item["track_id"]))
+
+    # 8. Passing Network per team (nodes + directed pass edges).
+    passing_networks = {"home": {"nodes": [], "edges": []}, "away": {"nodes": [], "edges": []}}
+    p_by_id = {p["track_id"]: p for p in players_report}
+    for team in ("home", "away"):
+        for p in players_report:
+            if p["team"] == team:
+                passing_networks[team]["nodes"].append(
+                    {
+                        "track_id": p["track_id"],
+                        "tactical_role": p["tactical_role"],
+                        "x": p["avg_xy"][0],
+                        "y": p["avg_xy"][1],
+                        "touches": p["touches"],
+                        "passes_completed": p["passes_completed"],
+                        "rating": p["rating"],
+                        "total_xt": p["total_xt"],
+                    }
+                )
+        edge_acc: dict[tuple[int, int], dict] = {}
+        for pev in pass_events:
+            if pev["completed"] and pev["team"] == team and pev["receiver_id"] is not None:
+                key = (int(pev["passer_id"]), int(pev["receiver_id"]))
+                if key not in edge_acc:
+                    edge_acc[key] = {"count": 0, "progressive_count": 0, "xt": 0.0}
+                edge_acc[key]["count"] += 1
+                if pev["progressive"]:
+                    edge_acc[key]["progressive_count"] += 1
+                edge_acc[key]["xt"] += pev["xt"]
+        for (src_id, dst_id), info in sorted(
+            edge_acc.items(), key=lambda item: -item[1]["count"]
+        ):
+            if src_id in p_by_id and dst_id in p_by_id:
+                passing_networks[team]["edges"].append(
+                    {
+                        "source": src_id,
+                        "target": dst_id,
+                        "source_xy": p_by_id[src_id]["avg_xy"],
+                        "target_xy": p_by_id[dst_id]["avg_xy"],
+                        "count": info["count"],
+                        "progressive_count": info["progressive_count"],
+                        "xt": round(info["xt"], 4),
+                    }
+                )
+
+    # 9. SofaScore Attack Momentum Timeline (signed dominance wave [-100 .. +100]).
+    bucket_s = 2.0 if duration_s <= 25.0 else (5.0 if duration_s <= 180.0 else 15.0)
+    n_buckets = max(1, math.ceil(duration_s / bucket_s)) if duration_s > 0 else 1
+    momentum_timeline = []
+    for b_idx in range(n_buckets):
+        t0 = b_idx * bucket_s
+        t1 = min(duration_s, (b_idx + 1) * bucket_s)
+        f0 = int(round(t0 * fps))
+        f1 = min(n_frames, int(round(t1 * fps)))
+        if f1 <= f0:
+            continue
+        sub_own = owners.iloc[f0:f1].owner_role.dropna()
+        h_own = int((sub_own == "home").sum())
+        a_own = int((sub_own == "away").sum())
+        poss_term = (
+            32.0 * (h_own - a_own) / (h_own + a_own) if (h_own + a_own) > 0 else 0.0
+        )
+
+        # Ball territory bias toward opponent goal.
+        b_xs = [
+            directions["home"] * ball_by_frame[f][0] / (length / 2.0)
+            for f in range(f0, f1)
+            if f in ball_by_frame
+        ]
+        terr_term = 28.0 * float(np.mean(b_xs)) if b_xs else 0.0
+
+        # xT + shot danger in this window.
+        h_threat, a_threat = 0.0, 0.0
+        for pev in pass_events:
+            if f0 <= pev["frame"] < f1 and pev["completed"]:
+                val = 380.0 * pev["xt"] + (14.0 if pev["into_box"] else 0.0)
+                if pev["team"] == "home":
+                    h_threat += val
+                else:
+                    a_threat += val
+        for cev in carry_events:
+            if f0 <= cev["start_frame"] < f1:
+                val = 350.0 * cev["xt"] + (12.0 if cev["into_box"] else 0.0)
+                if cev["team"] == "home":
+                    h_threat += val
+                else:
+                    a_threat += val
+        for sev in shot_events:
+            if f0 <= sev["frame"] < f1:
+                val = 35.0 + 90.0 * sev["xg"]
+                if sev["team"] == "home":
+                    h_threat += val
+                else:
+                    a_threat += val
+
+        raw = poss_term + terr_term + (h_threat - a_threat)
+        score = round(float(np.clip(100.0 * math.tanh(raw / 55.0), -100.0, 100.0)), 1)
+        momentum_timeline.append(
+            {
+                "bucket": b_idx,
+                "start_s": round(t0, 1),
+                "end_s": round(t1, 1),
+                "score": score,
+                "dominant": "home" if score > 5 else ("away" if score < -5 else "balanced"),
+            }
+        )
+
+    # 10. Aggregate comprehensive Head-to-Head Team Comparison stats.
+    poss_counts = owners.owner_role.value_counts()
+    poss_tot = int(poss_counts.sum())
+    teams_summary = {}
+
+    for team in ("home", "away"):
+        opp = "away" if team == "home" else "home"
+        sign = directions[team]
+        opp_sign = directions[opp]
+        t_players = [p for p in players_report if p["team"] == team]
+        t_passes = [p for p in pass_events if p["team"] == team]
+        t_cmp = [p for p in t_passes if p["completed"]]
+        t_carries = [c for c in carry_events if c["team"] == team]
+        t_shots = [s for s in shot_events if s["team"] == team]
+        t_recs = [r for r in recovery_events if r["team"] == team]
+        t_duels_won = sum(p["duels_won"] for p in t_players)
+        t_duels_lost = sum(p["duels_lost"] for p in t_players)
+
+        # PPDA: opponent completed+attempted passes in opponent build-up 60% / our defensive actions there.
+        opp_buildup_passes = sum(
+            1
+            for pev in pass_events
+            if pev["team"] == opp and opp_sign * pev["start_xy"][0] <= length * 0.10
+        )
+        high_def_actions = (
+            sum(
+                1
+                for r in t_recs
+                if r["height_m"] >= length * 0.40
+            )
+            + sum(
+                1
+                for d in duel_events
+                if sign * d["xy"][0] >= -length * 0.10
+            )
+            + pressing_counts[team]
+        )
+        ppda = (
+            round(opp_buildup_passes / high_def_actions, 2)
+            if high_def_actions > 0
+            else None
+        )
+
+        # Tactical shape & High/Mid/Low block % from position_series.
+        lines = pos_series[f"{team}_line"].dropna().to_numpy(dtype=float)
+        areas = pos_series[f"{team}_area"].dropna().to_numpy(dtype=float)
+        ns = pos_series[f"{team}_n"].dropna().to_numpy(dtype=float)
+        widths = pos_series[f"{team}_width"].dropna().to_numpy(dtype=float)
+        lengths_arr = pos_series[f"{team}_length"].dropna().to_numpy(dtype=float)
+        spaces = pos_series[f"{team}_space"].dropna().to_numpy(dtype=float)
+
+        block_dist = {"high_block_pct": None, "mid_block_pct": None, "low_block_pct": None}
+        if len(lines) > 0:
+            block_dist = {
+                "high_block_pct": round(float((lines >= 40.0).mean() * 100.0), 1),
+                "mid_block_pct": round(
+                    float(((lines >= 26.0) & (lines < 40.0)).mean() * 100.0), 1
+                ),
+                "low_block_pct": round(float((lines < 26.0).mean() * 100.0), 1),
+            }
+
+        compactness = (
+            round(float(np.mean(areas / np.maximum(ns, 1.0))), 1)
+            if len(areas) > 0 and len(areas) == len(ns)
+            else None
+        )
+
+        total_dist = round(sum(p["physical"]["distance_m"] for p in t_players), 1)
+        hsr_dist = round(sum(p["physical"]["hsr_plus_sprint_m"] for p in t_players), 1)
+        sprint_dist = round(
+            sum(
+                p["physical"]["zones_distance_m"]["sprinting_25_2_plus_kmh"]
+                for p in t_players
+            ),
+            1,
+        )
+        top_spd = max((p["physical"]["top_speed_kmh"] for p in t_players), default=0.0)
+        avg_rating = (
+            round(float(np.mean([p["rating"] for p in t_players])), 2)
+            if t_players
+            else None
+        )
+
+        pass_xt_sum = sum(p["pass_xt"] for p in t_players)
+        carry_xt_sum = sum(p["carry_xt"] for p in t_players)
+
+        teams_summary[team] = {
+            "name": getattr(clip.meta, team).name,
+            "colour": getattr(clip.meta, team).colour,
+            "formation": formations[team],
+            "average_rating": avg_rating,
+            "possession_pct": (
+                round(100.0 * float(poss_counts.get(team, 0)) / poss_tot, 1)
+                if poss_tot
+                else 0.0
+            ),
+            "field_tilt_pct": field_tilt[team],
+            "space_control_pct": (
+                round(float(spaces.mean() * 100.0), 1) if len(spaces) else None
+            ),
+            "xg": round(sum(s["xg"] for s in t_shots), 3),
+            "xt": round(pass_xt_sum + carry_xt_sum, 4),
+            "pass_xt": round(pass_xt_sum, 4),
+            "carry_xt": round(carry_xt_sum, 4),
+            "shots": len(t_shots),
+            "shots_on_target_trajectory": sum(
+                1 for s in t_shots if s["on_target_trajectory"]
+            ),
+            "key_passes": sum(p["key_passes"] for p in t_players),
+            "passes_completed": len(t_cmp),
+            "passes_attempted": len(t_passes),
+            "pass_accuracy_pct": (
+                round(100.0 * len(t_cmp) / len(t_passes), 1) if t_passes else None
+            ),
+            "pass_breakdown": {
+                "forward": sum(1 for p in t_cmp if p["direction"] == "forward"),
+                "lateral": sum(1 for p in t_cmp if p["direction"] == "lateral"),
+                "backward": sum(1 for p in t_cmp if p["direction"] == "backward"),
+                "short_u15m": sum(1 for p in t_cmp if p["length_bucket"] == "short"),
+                "medium_15_30m": sum(1 for p in t_cmp if p["length_bucket"] == "medium"),
+                "long_30m_plus": sum(1 for p in t_cmp if p["length_bucket"] == "long"),
+            },
+            "progressive_passes": sum(p["progressive_passes"] for p in t_players),
+            "line_breaking_passes": sum(p["line_breaking_passes"] for p in t_players),
+            "through_balls": sum(1 for p in t_cmp if p["through_ball"]),
+            "switches_of_play": sum(p["switches_of_play"] for p in t_players),
+            "crosses": sum(p["crosses"] for p in t_players),
+            "deep_completions": sum(p["deep_completions"] for p in t_players),
+            "carries": len(t_carries),
+            "progressive_carries": sum(p["progressive_carries"] for p in t_players),
+            "final_third_entries": sum(1 for p in t_cmp if p["into_final_third"])
+            + sum(1 for c in t_carries if c["into_final_third"]),
+            "penalty_box_entries": sum(1 for p in t_cmp if p["into_box"])
+            + sum(1 for c in t_carries if c["into_box"]),
+            "touches_in_box": sum(p["box_touches"] for p in t_players),
+            "attack_flanks": attack_flanks[team],
+            "ppda": ppda,
+            "pressing_actions": pressing_counts[team],
+            "ball_recoveries": len(t_recs),
+            "high_recoveries": sum(1 for r in t_recs if r["high_recovery"]),
+            "counterpress_recoveries": sum(1 for r in t_recs if r["counterpress"]),
+            "avg_recovery_height_m": (
+                round(float(np.mean([r["height_m"] for r in t_recs])), 1)
+                if t_recs
+                else None
+            ),
+            "interceptions": sum(p["interceptions"] for p in t_players),
+            "duels_won": t_duels_won,
+            "duels_total": t_duels_won + t_duels_lost,
+            "duels_won_pct": (
+                round(100.0 * t_duels_won / (t_duels_won + t_duels_lost), 1)
+                if (t_duels_won + t_duels_lost) > 0
+                else None
+            ),
+            "turnovers": sum(p["turnovers"] for p in t_players),
+            "shape": {
+                "mean_width_m": round(float(widths.mean()), 1) if len(widths) else None,
+                "mean_length_m": (
+                    round(float(lengths_arr.mean()), 1) if len(lengths_arr) else None
+                ),
+                "mean_area_m2": round(float(areas.mean()), 1) if len(areas) else None,
+                "compactness_m2_per_player": compactness,
+                "mean_defensive_line_m": (
+                    round(float(lines.mean()), 1) if len(lines) else None
+                ),
+                **block_dist,
+            },
+            "physical": {
+                "total_distance_m": total_dist,
+                "hsr_plus_sprint_distance_m": hsr_dist,
+                "sprint_distance_m": sprint_dist,
+                "sprints": sum(p["physical"]["sprints"] for p in t_players),
+                "high_accelerations": sum(
+                    p["physical"]["accelerations_high"] for p in t_players
+                ),
+                "high_decelerations": sum(
+                    p["physical"]["decelerations_high"] for p in t_players
+                ),
+                "top_speed_kmh": top_spd,
+            },
+            "xt_heatmap_8x12": np.round(xt_grid_team[team], 4).tolist(),
+        }
+
+    return {
+        "meta": {
+            "source": clip.meta.source,
+            "fps": fps,
+            "n_frames": n_frames,
+            "duration_s": round(duration_s, 2),
+            "usable_duration_s": round(usable_duration_s, 2),
+            "pitch_length_m": length,
+            "pitch_width_m": width,
+            "attack_directions": {**directions, "source": direction_source},
+            "camera": cam_diag,
+        },
+        "teams": teams_summary,
+        "ball_pitch_thirds": ball_thirds,
+        "momentum_timeline": momentum_timeline,
+        "mvp": (
+            {
+                "track_id": mvp_player["track_id"],
+                "team": mvp_player["team"],
+                "tactical_role": mvp_player["tactical_role"],
+                "rating": mvp_player["rating"],
+                "total_xt": mvp_player["total_xt"],
+                "xg": mvp_player["xg"],
+                "passes_completed": mvp_player["passes_completed"],
+            }
+            if mvp_player
+            else None
+        ),
+        "players": players_report,
+        "passing_networks": passing_networks,
+        "events": {
+            "shots": shot_events,
+            "passes": pass_events,
+            "carries": carry_events,
+            "recoveries": recovery_events,
+            "duels": duel_events,
+        },
+    }

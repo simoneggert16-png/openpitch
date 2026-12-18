@@ -1,0 +1,752 @@
+"""Interactive SofaScore/FotMob Match Center Web Studio & 1-Cam/2-Cam Upload Server.
+
+Provides:
+- Zero-dependency local HTTP server (`pitch-replay studio`) serving the Match Center UI
+- Multi-part / raw binary upload for 1-camera or 2-camera `.mp4` match clips
+- Interactive browser keyframe preview & live RANSAC homography validation (`fit_homography`)
+- Background RF-DETR + ByteTrack extraction & automatic Dual-Camera fusion jobs
+- Standalone static HTML Match Report exporter (`pitch-replay report`) for sharing / GitHub Pages
+"""
+
+from __future__ import annotations
+
+import base64
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from urllib.parse import parse_qs, unquote, urlparse
+import uuid
+import webbrowser
+
+import numpy as np
+
+from .analytics import full_analytics
+from .multicam import fuse_clips, load_multicam_meta, save_fused_clip
+from .stats import cumulative_team_stats, smoothed_speed
+from .tracking import Clip, load_clip
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip()).strip("-").lower()
+    return s or f"clip-{int(time.time())}"
+
+
+def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
+    """Serialize a Clip + full SofaScore/FotMob analytics into a compact UI bundle."""
+    analytics = full_analytics(clip)
+    multicam = getattr(clip, "_multicam_meta", None) or load_multicam_meta(clip._folder)
+    fps = clip.meta.fps
+    n_frames = clip.meta.n_frames
+
+    # Precompute smoothed km/h lookup per (frame, track_id).
+    sm = smoothed_speed(clip)
+    speed_lookup = {
+        (int(r.frame), int(r.track_id)): round(float(r.speed_mps) * 3.6, 1)
+        for r in sm.itertuples()
+        if np.isfinite(r.speed_mps)
+    }
+
+    poss_shares, pass_cum = cumulative_team_stats(clip)
+
+    # Compact per-frame array: [[track_id, role_code, x, y, observed_int, speed_kmh_or_null], ...]
+    role_to_code = {"home": 0, "away": 1, "referee": 2, "ball": 3, "unknown": 4}
+    frames_out: list[list] = [[] for _ in range(n_frames)]
+    for r in clip.frames.itertuples():
+        f = int(r.frame)
+        if 0 <= f < n_frames:
+            tid = int(r.track_id)
+            spd = speed_lookup.get((f, tid)) if bool(r.observed) else None
+            frames_out[f].append(
+                [
+                    tid,
+                    role_to_code.get(str(r.role), 4),
+                    round(float(r.x), 2),
+                    round(float(r.y), 2),
+                    1 if bool(r.observed) else 0,
+                    spd,
+                ]
+            )
+
+    # Camera view polygons (sampled every frame or stored compactly).
+    polygons: dict[str, list] = {}
+    if clip.view is not None:
+        for r in clip.view.itertuples():
+            poly = np.asarray(r.polygon, dtype=float).reshape(-1, 2)
+            polygons[str(int(r.frame))] = np.round(poly, 2).tolist()
+
+    has_video1 = bool(clip.meta.source_video and Path(clip.meta.source_video).is_file())
+    cam2_vid = multicam.get("cam2_source_video") if multicam else None
+    has_video2 = bool(cam2_vid and Path(cam2_vid).is_file())
+
+    return {
+        "id": clip_id,
+        "title": clip_id.replace("_", " ").replace("-", " ").title(),
+        "meta": {
+            "fps": fps,
+            "n_frames": n_frames,
+            "duration_s": round(n_frames / fps, 2) if fps > 0 else 0.0,
+            "pitch_length": clip.meta.pitch_length,
+            "pitch_width": clip.meta.pitch_width,
+            "home": {"name": clip.meta.home.name, "colour": clip.meta.home.colour},
+            "away": {"name": clip.meta.away.name, "colour": clip.meta.away.colour},
+            "source": clip.meta.source,
+            "video_start_s": clip.meta.video_start_s,
+            "has_video1": has_video1,
+            "has_video2": has_video2,
+            "usable": [1 if clip.usable(f) else 0 for f in range(n_frames)],
+        },
+        "running_hud": {
+            "possession_home_pct": np.round(poss_shares[:, 0] * 100.0, 1).tolist(),
+            "possession_away_pct": np.round(poss_shares[:, 1] * 100.0, 1).tolist(),
+            "passes_home": pass_cum[:, 0].astype(int).tolist(),
+            "passes_away": pass_cum[:, 1].astype(int).tolist(),
+        },
+        "frames": frames_out,
+        "polygons": polygons,
+        "dual_polygons": multicam.get("dual_polygons", {}) if multicam else {},
+        "analytics": analytics,
+    }
+
+
+def discover_clips(root: Path) -> dict[str, Path]:
+    """Find all valid tracking clip directories (`match.json` + `frames.parquet`) under root."""
+    root = Path(root)
+    found: dict[str, Path] = {}
+    if not root.exists():
+        return found
+    if (root / "match.json").is_file() and (root / "frames.parquet").is_file():
+        found[root.name] = root
+    for match_file in sorted(root.rglob("match.json")):
+        folder = match_file.parent
+        if any(part.startswith(".") for part in folder.relative_to(root).parts):
+            continue
+        if not (folder / "frames.parquet").is_file():
+            continue
+        rel = folder.relative_to(root).as_posix().replace("/", "__")
+        found[rel] = folder
+    return found
+
+
+def export_static_report(
+    clip_folders: list[Path] | Path, out_html: Path, title: str = "OpenPitch Match Center"
+) -> Path:
+    """Export a 100% standalone interactive HTML Match Center with embedded clip bundles."""
+    if isinstance(clip_folders, Path):
+        folders = [clip_folders]
+    else:
+        folders = list(clip_folders)
+    bundles = {}
+    order = []
+    for folder in folders:
+        folder = Path(folder)
+        cid = folder.name
+        if cid in bundles:
+            cid = f"{folder.parent.name}_{folder.name}"
+        clip = load_clip(folder)
+        # Strip local machine video paths in static open-source exports for privacy.
+        bundle = build_web_bundle(clip, cid)
+        bundle["meta"]["has_video1"] = False
+        bundle["meta"]["has_video2"] = False
+        bundles[cid] = bundle
+        order.append(cid)
+
+    template = Path(__file__).with_name("studio_ui.html").read_text(encoding="utf-8")
+    payload_js = json.dumps(
+        {"static_mode": True, "title": title, "order": order, "bundles": bundles},
+        separators=(",", ":"),
+    )
+    injected = template.replace(
+        "/*__EMBEDDED_STUDIO_DATA__*/",
+        f"window.__EMBEDDED_STUDIO_DATA__ = {payload_js};",
+    )
+    out_html = Path(out_html)
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+    out_html.write_text(injected, encoding="utf-8")
+    return out_html
+
+
+def _extract_keyframes_preview(
+    video_path: Path, start_s: float, end_s: float | None, every_s: float = 4.0
+) -> dict:
+    from .extract import require_extract
+
+    require_extract()
+    import cv2
+    from .extract.video import VideoReader
+
+    with VideoReader(video_path, start_s, end_s) as reader:
+        fps = reader.info.fps
+        n_frames = reader.info.n_frames
+        width, height = reader.info.width, reader.info.height
+        step = max(1, int(round(every_s * fps)))
+        indices = list(range(0, n_frames, step))
+        if not indices:
+            indices = [0]
+        if len(indices) > 12:
+            # Cap browser preview strip to 12 evenly spaced keyframes for responsiveness.
+            picks = np.linspace(0, len(indices) - 1, 12).round().astype(int)
+            indices = sorted({indices[i] for i in picks})
+        keyframes = []
+        for local_f in indices:
+            source_f = reader.first + local_f
+            bgr = reader.read(local_f)
+            scale = min(1.0, 960.0 / max(1, width))
+            disp = (
+                cv2.resize(bgr, (round(width * scale), round(height * scale)))
+                if scale < 1.0
+                else bgr
+            )
+            ok, jpg = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+            b64 = base64.b64encode(jpg.tobytes()).decode("ascii") if ok else ""
+            keyframes.append(
+                {
+                    "frame": int(source_f),
+                    "local_frame": int(local_f),
+                    "t_s": round(source_f / fps, 2),
+                    "jpeg_data_url": f"data:image/jpeg;base64,{b64}",
+                }
+            )
+    return {
+        "fps": fps,
+        "n_frames": n_frames,
+        "width": width,
+        "height": height,
+        "keyframes": keyframes,
+    }
+
+
+def _pitch_wireframe_segments(length: float = 105.0, width: float = 68.0) -> list[list[tuple[float, float]]]:
+    """2D pitch line polylines in metre coordinates for live homography projection preview."""
+    hl, hw = length / 2.0, width / 2.0
+    segs = [
+        [(-hl, -hw), (hl, -hw), (hl, hw), (-hl, hw), (-hl, -hw)],
+        [(0.0, -hw), (0.0, hw)],
+    ]
+    # Centre circle
+    circle = [
+        (9.15 * np.cos(a), 9.15 * np.sin(a))
+        for a in np.linspace(0, 2 * np.pi, 37)
+    ]
+    segs.append([(float(x), float(y)) for x, y in circle])
+    for sign in (-1, 1):
+        gx = sign * hl
+        px = gx - sign * 16.5
+        six_x = gx - sign * 5.5
+        segs.append([(gx, -20.16), (px, -20.16), (px, 20.16), (gx, 20.16)])
+        segs.append([(gx, -9.16), (six_x, -9.16), (six_x, 9.16), (gx, 9.16)])
+    return segs
+
+
+def preview_homography_fit(
+    points_dict: dict[str, list[float]],
+    image_width: int,
+    image_height: int,
+    length: float = 105.0,
+    width: float = 68.0,
+) -> dict:
+    """Validate clicked landmarks and project 2D pitch lines back into image pixels."""
+    from .extract.homography import CalibrationError, fit_homography, unproject
+    from .extract.pitch_model import landmarks
+
+    table = landmarks(length, width)
+    img_pts, pitch_pts = [], []
+    for name, pt in points_dict.items():
+        if name in table and isinstance(pt, (list, tuple)) and len(pt) == 2:
+            img_pts.append((float(pt[0]), float(pt[1])))
+            pitch_pts.append(table[name])
+    if len(img_pts) < 4:
+        return {"valid": False, "reason": f"Click at least 4 non-collinear landmarks ({len(img_pts)}/4 placed)."}
+    try:
+        fit = fit_homography(img_pts, pitch_pts)
+    except CalibrationError as exc:
+        return {"valid": False, "reason": str(exc)}
+
+    projected_lines = []
+    for poly in _pitch_wireframe_segments(length, width):
+        pts_m = np.asarray(poly, dtype=float)
+        px = unproject(fit.H, pts_m)
+        clean = []
+        for x_val, y_val in px:
+            if (
+                np.isfinite(x_val)
+                and np.isfinite(y_val)
+                and -image_width * 2 <= x_val <= image_width * 3
+                and -image_height * 2 <= y_val <= image_height * 3
+            ):
+                clean.append([round(float(x_val), 1), round(float(y_val), 1)])
+            else:
+                if len(clean) >= 2:
+                    projected_lines.append(clean)
+                clean = []
+        if len(clean) >= 2:
+            projected_lines.append(clean)
+
+    return {
+        "valid": True,
+        "n_inliers": fit.n_inliers,
+        "residual_m": (
+            round(float(fit.residual_m), 3) if np.isfinite(fit.residual_m) else None
+        ),
+        "projected_lines": projected_lines,
+    }
+
+
+class StudioState:
+    def __init__(self, build_dir: Path):
+        self.build_dir = Path(build_dir).resolve()
+        self.build_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir = self.build_dir / ".studio_uploads"
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.bundle_cache: dict[tuple[str, int], dict] = {}
+        self.sessions: dict[str, dict] = {}
+        self.jobs: dict[str, dict] = {}
+        self.lock = threading.Lock()
+
+    def get_bundle(self, clip_id: str, folder: Path) -> dict:
+        mtime = int((folder / "frames.parquet").stat().st_mtime_ns)
+        key = (clip_id, mtime)
+        with self.lock:
+            if key in self.bundle_cache:
+                return self.bundle_cache[key]
+        bundle = build_web_bundle(load_clip(folder), clip_id)
+        with self.lock:
+            self.bundle_cache[key] = bundle
+        return bundle
+
+
+def _run_extraction_job(state: StudioState, job_id: str, payload: dict) -> None:
+    def update(**kwargs):
+        with state.lock:
+            state.jobs[job_id].update(kwargs)
+
+    try:
+        from .extract import require_extract
+
+        require_extract()
+        from .extract.calibration import Calibration, Keyframe, KeyframeFlowMapper, save_calibration
+        from .extract.detect import RFDetrDetector
+        from .extract.pipeline import ExtractConfig, run_extract
+
+        session_id = payload["session_id"]
+        with state.lock:
+            sess = state.sessions.get(session_id)
+        if not sess:
+            raise ValueError("Upload session expired or not found")
+
+        slug = _slugify(payload.get("title") or sess["title"])
+        out_root = state.build_dir / slug
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        start_s = float(sess.get("start_s", 0.0))
+        end_s = sess.get("end_s")
+        end_s = float(end_s) if end_s is not None else None
+        model_size = payload.get("model_size", "nano")
+        device = payload.get("device", "auto")
+        home_attacks = payload.get("home_attacks") or None
+        if home_attacks == "auto":
+            home_attacks = None
+
+        def build_cal(cam_key: str, kf_list: list[dict]) -> Path:
+            info = sess[cam_key]
+            kfs = []
+            for item in kf_list:
+                pts = {
+                    k: (float(v[0]), float(v[1]))
+                    for k, v in item.get("points", {}).items()
+                }
+                if len(pts) >= 4:
+                    kfs.append(Keyframe(int(item["frame"]), pts, sorted(pts.keys())))
+            if not kfs:
+                raise ValueError(f"No confirmed keyframes (>= 4 landmarks) supplied for {cam_key}")
+            cal = Calibration(
+                video=str(info["path"]),
+                fps=float(info["fps"]),
+                pitch_length=105.0,
+                pitch_width=68.0,
+                keyframes=kfs,
+            )
+            cal_path = out_root / f"{cam_key}_calibration.json"
+            save_calibration(cal, cal_path)
+            return cal_path
+
+        dual = "cam2" in sess and bool(payload.get("cam2_keyframes"))
+        detector = RFDetrDetector(size=model_size, device=device)
+
+        # Extract Camera 1
+        update(status="running", stage="Camera 1: validating calibration", pct=8)
+        cal1_path = build_cal("cam1", payload.get("cam1_keyframes", []))
+        from .extract.calibration import load_calibration
+
+        mapper1 = KeyframeFlowMapper(load_calibration(cal1_path))
+        cfg1 = ExtractConfig(
+            start_s=start_s,
+            end_s=end_s,
+            device=device,
+            detector=detector,
+            mapper=mapper1,
+            home_attacks=home_attacks,
+        )
+        cam1_out = (out_root / "cam1_tracking") if dual else out_root
+
+        def prog1(stage_name: str, i: int, n: int):
+            base = 12 if dual else 15
+            span = 36 if dual else 75
+            frac = (i / max(1, n)) if n else 1.0
+            update(stage=f"Cam 1 · {stage_name}", pct=min(92, round(base + span * frac)))
+
+        clip1 = run_extract(Path(sess["cam1"]["path"]), cam1_out, cfg1, prog1)
+
+        if dual:
+            update(stage="Camera 2: validating calibration", pct=50)
+            cal2_path = build_cal("cam2", payload.get("cam2_keyframes", []))
+            mapper2 = KeyframeFlowMapper(load_calibration(cal2_path))
+            cfg2 = ExtractConfig(
+                start_s=start_s,
+                end_s=end_s,
+                device=device,
+                detector=detector,
+                mapper=mapper2,
+                home_attacks=None,
+            )
+            cam2_out = out_root / "cam2_tracking"
+
+            def prog2(stage_name: str, i: int, n: int):
+                frac = (i / max(1, n)) if n else 1.0
+                update(stage=f"Cam 2 · {stage_name}", pct=min(88, round(52 + 34 * frac)))
+
+            clip2 = run_extract(Path(sess["cam2"]["path"]), cam2_out, cfg2, prog2)
+
+            update(stage="Fusing Camera 1 + Camera 2 onto unified 105x68m pitch", pct=91)
+            raw_off = payload.get("offset_s")
+            manual_off = (
+                float(raw_off)
+                if raw_off is not None and str(raw_off).strip() != ""
+                else None
+            )
+            fused, rep, extra = fuse_clips(
+                clip1, clip2, offset_s=manual_off, auto_sync=(manual_off is None)
+            )
+            save_fused_clip(fused, rep, extra, out_root)
+
+        update(stage="Computing SofaScore / FotMob Pro Analytics", pct=96)
+        clips = discover_clips(state.build_dir)
+        result_id = slug
+        for cid, folder in clips.items():
+            if folder.resolve() == out_root.resolve():
+                result_id = cid
+                break
+        state.get_bundle(result_id, out_root)
+        update(status="completed", stage="Complete", pct=100, result_clip=result_id)
+    except Exception as exc:
+        update(status="failed", stage="Error", error=str(exc))
+
+
+def _make_handler(state: StudioState):
+    ui_path = Path(__file__).with_name("studio_ui.html")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return  # Keep terminal output clean
+
+        def _send_json(self, data: object, status: int = 200) -> None:
+            raw = json.dumps(data, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(body.decode("utf-8"))
+
+        def _serve_video_file(self, path: Path) -> None:
+            if not path.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND, "Video file not found")
+                return
+            size = path.stat().st_size
+            mime = mimetypes.guess_type(str(path))[0] or "video/mp4"
+            range_hdr = self.headers.get("Range")
+            start, end = 0, size - 1
+            status = HTTPStatus.OK
+            if range_hdr and range_hdr.startswith("bytes="):
+                m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+                if m:
+                    if m.group(1):
+                        start = int(m.group(1))
+                    if m.group(2):
+                        end = min(size - 1, int(m.group(2)))
+                    if start <= end < size:
+                        status = HTTPStatus.PARTIAL_CONTENT
+            length = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        break
+                    remaining -= len(chunk)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            route = parsed.path
+
+            if route in ("/", "/index.html"):
+                html = ui_path.read_text(encoding="utf-8").encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if route == "/api/landmarks":
+                from .extract.pitch_model import landmarks
+
+                table = landmarks(105.0, 68.0)
+                # Deduplicatefar/top aliases for cleaner UI picker while keeping canonical keys.
+                canonical = {
+                    k: [round(v[0], 3), round(v[1], 3)]
+                    for k, v in table.items()
+                    if not k.endswith(("_top", "_bottom"))
+                    or "area" in k
+                    or "circle" in k
+                }
+                self._send_json({"pitch_length": 105.0, "pitch_width": 68.0, "landmarks": canonical})
+                return
+
+            if route == "/api/clips":
+                clips = discover_clips(state.build_dir)
+                items = []
+                for cid, folder in clips.items():
+                    # Hide intermediate cam1_tracking/cam2_tracking sub-bundles if parent is a fused dual-cam clip.
+                    if cid.endswith(("__cam1_tracking", "__cam2_tracking")):
+                        continue
+                    try:
+                        meta_raw = json.loads((folder / "match.json").read_text(encoding="utf-8"))
+                        mc = load_multicam_meta(folder)
+                        mode = (
+                            "dual_camera"
+                            if mc
+                            else (
+                                "single_camera"
+                                if meta_raw.get("source_video")
+                                else "full_pitch_tracking"
+                            )
+                        )
+                        fps = float(meta_raw.get("fps", 25.0))
+                        nf = int(meta_raw.get("n_frames", 0))
+                        items.append(
+                            {
+                                "id": cid,
+                                "title": cid.replace("__", " / ").replace("_", " ").replace("-", " ").title(),
+                                "source": meta_raw.get("source", ""),
+                                "camera_mode": mode,
+                                "duration_s": round(nf / fps, 1) if fps > 0 else 0.0,
+                                "home": meta_raw.get("home", {}),
+                                "away": meta_raw.get("away", {}),
+                            }
+                        )
+                    except Exception:
+                        continue
+                self._send_json({"clips": items})
+                return
+
+            m_bundle = re.fullmatch(r"/api/clips/([^/]+)/bundle", route)
+            if m_bundle:
+                cid = unquote(m_bundle.group(1))
+                clips = discover_clips(state.build_dir)
+                if cid not in clips:
+                    self._send_json({"error": f"Unknown clip: {cid}"}, 404)
+                    return
+                try:
+                    bundle = state.get_bundle(cid, clips[cid])
+                    self._send_json(bundle)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            m_vid = re.fullmatch(r"/api/clips/([^/]+)/video([12]?)", route)
+            if m_vid:
+                cid = unquote(m_vid.group(1))
+                which = m_vid.group(2) or "1"
+                clips = discover_clips(state.build_dir)
+                if cid not in clips:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Clip not found")
+                    return
+                folder = clips[cid]
+                if which == "2":
+                    mc = load_multicam_meta(folder)
+                    vpath = Path(mc["cam2_source_video"]) if mc and mc.get("cam2_source_video") else None
+                else:
+                    meta_raw = json.loads((folder / "match.json").read_text(encoding="utf-8"))
+                    vpath = Path(meta_raw["source_video"]) if meta_raw.get("source_video") else None
+                if vpath is None:
+                    self.send_error(HTTPStatus.NOT_FOUND, "No source video linked")
+                    return
+                self._serve_video_file(vpath)
+                return
+
+            m_job = re.fullmatch(r"/api/jobs/([^/]+)", route)
+            if m_job:
+                jid = unquote(m_job.group(1))
+                with state.lock:
+                    job = state.jobs.get(jid)
+                if not job:
+                    self._send_json({"error": "Job not found"}, 404)
+                    return
+                self._send_json(job)
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            route = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if route == "/api/upload/file":
+                # Raw streaming upload: /api/upload/file?session_id=...&slot=cam1&filename=...&start_s=0&end_s=15
+                session_id = (qs.get("session_id") or [uuid.uuid4().hex[:12]])[0]
+                slot = (qs.get("slot") or ["cam1"])[0]
+                if slot not in ("cam1", "cam2"):
+                    self._send_json({"error": "slot must be cam1 or cam2"}, 400)
+                    return
+                orig_name = Path((qs.get("filename") or [f"{slot}.mp4"])[0]).name
+                suffix = Path(orig_name).suffix or ".mp4"
+                title = (qs.get("title") or [Path(orig_name).stem])[0]
+                start_s = float((qs.get("start_s") or ["0"])[0] or 0.0)
+                end_raw = (qs.get("end_s") or [""])[0].strip()
+                end_s = float(end_raw) if end_raw else None
+                every_s = float((qs.get("every_s") or ["4.0"])[0] or 4.0)
+
+                sess_dir = state.uploads_dir / _slugify(session_id)
+                sess_dir.mkdir(parents=True, exist_ok=True)
+                dest = sess_dir / f"{slot}{suffix}"
+                length = int(self.headers.get("Content-Length", "0"))
+                remaining = length
+                with dest.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(131072, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+
+                try:
+                    preview = _extract_keyframes_preview(dest, start_s, end_s, every_s)
+                except Exception as exc:
+                    dest.unlink(missing_ok=True)
+                    self._send_json({"error": f"Failed to decode video ({orig_name}): {exc}"}, 400)
+                    return
+
+                with state.lock:
+                    sess = state.sessions.setdefault(
+                        session_id,
+                        {
+                            "session_id": session_id,
+                            "title": title,
+                            "start_s": start_s,
+                            "end_s": end_s,
+                        },
+                    )
+                    sess["title"] = title
+                    sess["start_s"] = start_s
+                    sess["end_s"] = end_s
+                    sess[slot] = {
+                        "path": str(dest.resolve()),
+                        "filename": orig_name,
+                        **preview,
+                    }
+
+                self._send_json(
+                    {
+                        "session_id": session_id,
+                        "slot": slot,
+                        "filename": orig_name,
+                        **preview,
+                    }
+                )
+                return
+
+            if route == "/api/calibrate/check":
+                try:
+                    body = self._read_json()
+                    res = preview_homography_fit(
+                        body.get("points", {}),
+                        int(body.get("width", 1920)),
+                        int(body.get("height", 1080)),
+                    )
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"valid": False, "reason": str(exc)}, 400)
+                return
+
+            if route == "/api/jobs/extract":
+                try:
+                    body = self._read_json()
+                    job_id = uuid.uuid4().hex[:10]
+                    with state.lock:
+                        state.jobs[job_id] = {
+                            "job_id": job_id,
+                            "status": "queued",
+                            "stage": "Starting extraction pipeline...",
+                            "pct": 2,
+                            "error": None,
+                            "result_clip": None,
+                        }
+                    t = threading.Thread(
+                        target=_run_extraction_job,
+                        args=(state, job_id, body),
+                        daemon=True,
+                    )
+                    t.start()
+                    self._send_json({"job_id": job_id})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    return Handler
+
+
+def run_studio(
+    build_dir: Path = Path("build"),
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+) -> None:
+    state = StudioState(build_dir)
+    server = ThreadingHTTPServer((host, port), _make_handler(state))
+    url = f"http://{host}:{server.server_port}"
+    print(f"OpenPitch Match Center Studio running at {url}", flush=True)
+    print(f"Clips directory: {state.build_dir}", flush=True)
+    if open_browser and not os.environ.get("CI"):
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
