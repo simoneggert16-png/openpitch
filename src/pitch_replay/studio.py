@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -640,6 +641,38 @@ def _run_export_mp4_job(state: StudioState, job_id: str, payload: dict) -> None:
         update(status="failed", stage="Error", error=str(exc))
 
 
+PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="56" fill="#171c1f"/>
+  <rect x="24" y="42" width="208" height="172" rx="16" fill="#203b27" stroke="#46c252" stroke-width="6"/>
+  <line x1="128" y1="42" x2="128" y2="214" stroke="rgba(255,255,255,0.55)" stroke-width="4"/>
+  <circle cx="128" cy="128" r="34" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="4"/>
+  <line x1="74" y1="154" x2="128" y2="104" stroke="#7a84ff" stroke-width="6" stroke-linecap="round"/>
+  <line x1="128" y1="104" x2="184" y2="124" stroke="#46c252" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="74" cy="154" r="13" fill="#7a84ff" stroke="#fff" stroke-width="3"/>
+  <circle cx="128" cy="104" r="13" fill="#46c252" stroke="#fff" stroke-width="3"/>
+  <circle cx="184" cy="124" r="13" fill="#46c252" stroke="#fff" stroke-width="3"/>
+</svg>
+"""
+
+PWA_MANIFEST = {
+    "name": "OpenPitch — SofaScore & Veo Coach",
+    "short_name": "OpenPitch",
+    "description": "1:1 SofaScore Match Center, Veo Tactical Analysebrett, Opponent Scouting & AI Head Coach",
+    "start_url": "./",
+    "display": "standalone",
+    "background_color": "#000000",
+    "theme_color": "#171c1f",
+    "icons": [
+        {
+            "src": "icon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any maskable",
+        }
+    ],
+}
+
+
 def _make_handler(state: StudioState):
     ui_path = Path(__file__).with_name("studio_ui.html")
 
@@ -647,14 +680,26 @@ def _make_handler(state: StudioState):
         def log_message(self, fmt, *args):
             return  # Keep terminal output clean
 
-        def _send_json(self, data: object, status: int = 200) -> None:
-            raw = json.dumps(data, allow_nan=False).encode("utf-8")
+        def _send_bytes(self, raw: bytes, content_type: str, status: int = 200, cache: str = "no-store") -> None:
+            accept_enc = self.headers.get("Accept-Encoding", "")
+            use_gzip = "gzip" in accept_enc and len(raw) >= 1024
+            payload = gzip.compress(raw, compresslevel=5) if use_gzip else raw
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", content_type)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", cache)
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+
+        def _send_json(self, data: object, status: int = 200) -> None:
+            raw = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0"))
@@ -706,11 +751,15 @@ def _make_handler(state: StudioState):
 
             if route in ("/", "/index.html"):
                 html = ui_path.read_text(encoding="utf-8").encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html)))
-                self.end_headers()
-                self.wfile.write(html)
+                self._send_bytes(html, "text/html; charset=utf-8")
+                return
+
+            if route == "/manifest.json":
+                self._send_json(PWA_MANIFEST)
+                return
+
+            if route == "/icon.svg":
+                self._send_bytes(PWA_ICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", cache="public, max-age=3600")
                 return
 
             if route == "/api/landmarks":

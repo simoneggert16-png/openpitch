@@ -1,0 +1,17 @@
+{
+  "name": "OpenPitch — SofaScore & Veo Coach",
+  "short_name": "OpenPitch",
+  "description": "1:1 SofaScore Match Center, Veo Tactical Analysebrett, Opponent Scouting & AI Head Coach",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#171c1f",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -2,7 +2,14 @@
 <html lang="en" class="dark">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#171c1f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="OpenPitch">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
 <title>OpenPitch — SofaScore Match Center, Veo Analysebrett &amp; AI Head Coach</title>
 <style>
 :root {
@@ -840,6 +847,179 @@ button, select, input, textarea { font: inherit; color: inherit; }
   background: linear-gradient(90deg, var(--sf-brand), var(--sf-home));
   transition: width 0.25s ease;
 }
+
+/* Native Mobile Bottom Navigation Bar & Bottom-Sheet Handle */
+.sf-mobile-nav { display: none; }
+.drawer-grab-handle { display: none; }
+
+@media (max-width: 768px) {
+  .sf-topbar-inner {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .sf-brand-tag,
+  #btnExportMp4,
+  #btnExportHtml,
+  #btnNativePygame,
+  #btnRevealFolder {
+    display: none !important;
+  }
+  .sf-brand-mark { width: 30px; height: 30px; font-size: 13px; border-radius: 8px; }
+  .sf-brand-name { font-size: 16px; }
+  .sf-top-controls {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+  }
+  .sf-select {
+    min-width: 0 !important;
+    width: 100%;
+    font-size: 16px !important; /* Prevents iOS Safari auto-zoom */
+    padding: 7px 12px;
+  }
+  .sf-input {
+    font-size: 16px !important; /* Prevents iOS Safari auto-zoom */
+  }
+  .sf-page {
+    padding: 10px 10px calc(86px + env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+  .sf-card {
+    padding: 13px 13px;
+    border-radius: 14px;
+  }
+  .sf-card-head { margin-bottom: 10px; gap: 8px; }
+  .sf-card-title { font-size: 14px; }
+
+  /* Compact 3-Column Mobile SofaScore Hero Scoreboard */
+  .sf-hero-crumb {
+    padding: 10px 13px 0;
+    font-size: 11px;
+  }
+  #matchBreadcrumb { display: none; }
+  .sf-cam-badge { width: 100%; justify-content: center; font-size: 11px; }
+  .sf-hero-grid {
+    padding: 12px 10px 14px;
+    grid-template-columns: 1fr auto 1fr;
+    gap: 8px;
+    align-items: start;
+  }
+  .sf-hero-team,
+  .sf-hero-team.away {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
+  }
+  .sf-crest { width: 42px; height: 42px; font-size: 15px; }
+  .sf-team-title { font-size: 13.5px; line-height: 1.2; word-break: break-word; }
+  .sf-team-meta,
+  .sf-hero-team.away .sf-team-meta {
+    justify-content: center;
+    gap: 4px;
+    margin-top: 3px;
+  }
+  .sf-meta-chip { font-size: 10.5px; padding: 2px 6px; }
+  .sf-score-center { min-width: 96px; padding-top: 4px; }
+  .sf-xg-score { font-size: 22px; gap: 5px; }
+  .sf-xg-score .sep { font-size: 17px; }
+  .sf-score-sub { font-size: 10px; }
+  #xtHeadline { display: none; }
+
+  /* Horizontal Swipeable Toolbars without Multi-Row Wrapping Clutter */
+  .sf-tabs { padding: 0 8px; scrollbar-width: none; }
+  .sf-tabs::-webkit-scrollbar { display: none; }
+  .sf-tab-btn { padding: 11px 12px 10px; font-size: 12.5px; }
+
+  .veo-pane-bar { padding: 7px 10px; }
+  .veo-pane-bar .tool-group,
+  #drawToolBtns,
+  #playlistFilterBtns,
+  #statCatBtns,
+  #coachQuickPrompts,
+  #tacticalModeBtns {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    max-width: 100%;
+    padding-bottom: 2px;
+  }
+  .veo-pane-bar .tool-group::-webkit-scrollbar,
+  #drawToolBtns::-webkit-scrollbar,
+  #playlistFilterBtns::-webkit-scrollbar,
+  #statCatBtns::-webkit-scrollbar,
+  #coachQuickPrompts::-webkit-scrollbar { display: none; }
+
+  .pill-btn { min-height: 33px; padding: 6px 12px; }
+  .transport-bar { padding: 10px; gap: 8px; }
+  .scrubber-range { order: -1; flex: 1 1 100%; width: 100%; height: 26px; }
+  .telestrator-bar { padding: 10px; gap: 8px; }
+  #freezeNoteInput { flex: 1; min-width: 140px; width: auto !important; }
+
+  /* Statistics & Grid Adjustments */
+  .sf-stat-top { grid-template-columns: 62px 1fr 62px; font-size: 12px; }
+  .sf-stat-name { font-size: 11.5px; }
+  .scout-grid, .phase-grid { grid-template-columns: 1fr; }
+
+  /* Native iOS / Android SofaScore Bottom-Sheet Player Drawer */
+  .sf-player-drawer {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 85dvh;
+    max-height: 85vh;
+    border-radius: 22px 22px 0 0;
+    transform: translateY(105%);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .sf-player-drawer.open { transform: translateY(0); }
+  .drawer-grab-handle {
+    display: block;
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.25);
+    margin: 8px auto 0;
+    flex-shrink: 0;
+  }
+
+  /* Fixed SofaScore Mobile Bottom Tab Bar */
+  .sf-mobile-nav {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 95;
+    background: rgba(23, 28, 31, 0.96);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--divider-strong);
+    padding: 5px 4px calc(6px + env(safe-area-inset-bottom));
+  }
+  .sf-mnav-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .sf-mnav-btn .m-ico { font-size: 15px; line-height: 1.1; }
+  .sf-mnav-btn.active { color: #ffffff; }
+  .sf-mnav-btn.active .m-ico { color: var(--sf-away); }
+}
 </style>
 </head>
 <body>
@@ -1486,9 +1666,10 @@ button, select, input, textarea { font: inherit; color: inherit; }
   </section>
 </main>
 
-<!-- FLOATING RIGHT-SIDE SOFASCORE PLAYER DRAWER (#272C32) -->
+<!-- FLOATING RIGHT-SIDE / MOBILE BOTTOM-SHEET SOFASCORE PLAYER DRAWER (#272C32) -->
 <div id="drawerBackdrop" class="sf-drawer-backdrop"></div>
 <aside id="playerDrawer" class="sf-player-drawer" aria-label="SofaScore Player Dossier">
+  <div class="drawer-grab-handle"></div>
   <div class="drawer-header">
     <div style="display:flex;align-items:center;gap:12px">
       <div id="drAvatar" class="drawer-avatar">10</div>
@@ -1553,6 +1734,16 @@ button, select, input, textarea { font: inherit; color: inherit; }
     </button>
   </div>
 </aside>
+
+<!-- NATIVE MOBILE BOTTOM TAB NAVIGATION BAR -->
+<nav id="mobileBottomNav" class="sf-mobile-nav" aria-label="Mobile Navigation">
+  <button class="sf-mnav-btn active" data-tab="tabDetails" type="button"><span class="m-ico">&#9654;</span><span>Analyse</span></button>
+  <button class="sf-mnav-btn" data-tab="tabLineups" type="button"><span class="m-ico">&#9917;</span><span>Lineups</span></button>
+  <button class="sf-mnav-btn" data-tab="tabStats" type="button"><span class="m-ico">&#9776;</span><span>Stats</span></button>
+  <button class="sf-mnav-btn" data-tab="tabScouting" type="button"><span class="m-ico">&#8982;</span><span>Scouting</span></button>
+  <button class="sf-mnav-btn" data-tab="tabCoach" type="button"><span class="m-ico">&#9733;</span><span>AI Coach</span></button>
+  <button class="sf-mnav-btn" data-tab="tabUpload" type="button"><span class="m-ico">&#43;</span><span>Veo Cam</span></button>
+</nav>
 
 <script>
 /*__EMBEDDED_STUDIO_DATA__*/
@@ -2007,12 +2198,15 @@ button, select, input, textarea { font: inherit; color: inherit; }
   }
 
   // ==================== LIVE 2D PITCH & LIVE 3D VIDEO AI RENDERERS ====================
+  const canVideo1 = (b) => Boolean(b && b.meta && b.meta.has_video1 && (!IS_STATIC || b.meta.video1_url));
+  const canVideo2 = (b) => Boolean(b && b.meta && b.meta.has_video2 && (!IS_STATIC || b.meta.video2_url));
+
   function renderVideoOverlay(bundle, ent) {
     const canvas = $("videoOverlayCanvas");
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!bundle || IS_STATIC || !bundle.meta.has_video1) return;
+    if (!canVideo1(bundle)) return;
 
     const Hpack = getInterpolatedHomography(bundle, state.frameFloat);
     if (!Hpack) return;
@@ -2539,20 +2733,63 @@ button, select, input, textarea { font: inherit; color: inherit; }
     ctx.beginPath(); ctx.moveTo(px, 6); ctx.lineTo(px, H - 6); ctx.stroke();
   }
 
-  // ==================== SOFASCORE LINEUPS DARK PITCH (1:1 final_step_112.png) ====================
+  // ==================== SOFASCORE LINEUPS DARK PITCH (LANDSCAPE DESKTOP + VERTICAL PORTRAIT MOBILE!) ====================
+  function drawVerticalPortraitDarkPitch(ctx, canvas, L = 105, W = 68, pad = 22) {
+    const cw = canvas.width, ch = canvas.height;
+    const scale = Math.min((cw - 2 * pad) / W, (ch - 2 * pad) / L);
+    const pw = W * scale, ph = L * scale;
+    const ox = (cw - pw) / 2, oy = (ch - ph) / 2;
+    const toPx = (xm, ym) => [
+      ox + ((ym + W / 2) / W) * pw,
+      oy + ((xm + L / 2) / L) * ph,
+    ];
+
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = "#171c1f"; ctx.fillRect(0, 0, cw, ch);
+    ctx.fillStyle = "#1b2126"; ctx.fillRect(ox, oy, pw, ph);
+    ctx.strokeStyle = "rgba(255,255,255,0.17)";
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(ox, oy, pw, ph);
+
+    const hl = L / 2, hw = W / 2;
+    const [mx0, my0] = toPx(0, -hw), [mx1, my1] = toPx(0, hw);
+    ctx.beginPath(); ctx.moveTo(mx0, my0); ctx.lineTo(mx1, my1); ctx.stroke();
+
+    const [ccx, ccy] = toPx(0, 0);
+    ctx.beginPath(); ctx.arc(ccx, ccy, 9.15 * scale, 0, Math.PI * 2); ctx.stroke();
+
+    for (const s of [-1, 1]) {
+      const gx = s * hl;
+      const [p1x, p1y] = toPx(Math.min(gx, gx - s * 16.5), -20.16);
+      ctx.strokeRect(p1x, p1y, 40.32 * scale, 16.5 * scale);
+      const [g1x, g1y] = toPx(Math.min(gx, gx - s * 5.5), -9.16);
+      ctx.strokeRect(g1x, g1y, 18.32 * scale, 5.5 * scale);
+    }
+    return { ox, oy, pw, ph, scale, toPx };
+  }
+
   function renderFormationPitch() {
     const b = state.bundle;
     const canvas = $("formationCanvas");
     if (!b || !canvas) return;
+    const isPortraitMobile = window.innerWidth <= 680;
+    const wantW = isPortraitMobile ? 680 : 1280;
+    const wantH = isPortraitMobile ? 1080 : 720;
+    if (canvas.width !== wantW || canvas.height !== wantH) {
+      canvas.width = wantW;
+      canvas.height = wantH;
+    }
+
     const ctx = canvas.getContext("2d");
     const L = b.meta.pitch_length, W = b.meta.pitch_width;
-    const tf = drawPitchBase(ctx, canvas, L, W, 32, "dark");
+    const tf = isPortraitMobile
+      ? drawVerticalPortraitDarkPitch(ctx, canvas, L, W, 22)
+      : drawPitchBase(ctx, canvas, L, W, 32, "dark");
 
     const th = b.analytics.teams.home, ta = b.analytics.teams.away;
     $("lineupHomeHeader").textContent = `${th.name} · ${th.formation}`;
     $("lineupAwayHeader").textContent = `${ta.name} · ${ta.formation}`;
 
-    // Select top 11 players per team by observed frames and spread cleanly on their respective half!
     const dirs = b.analytics.meta.attack_directions || { home: 1, away: -1 };
     const mvpId = b.analytics.mvp ? b.analytics.mvp.track_id : null;
     const nodes = [];
@@ -2565,7 +2802,6 @@ button, select, input, textarea { font: inherit; color: inherit; }
         .slice(0, 11);
       if (!squad.length) continue;
 
-      // Arrange starters into 4 crisp SofaScore formation columns (GK | DEF | MID | ATT)
       const sideSign = team === "home" ? -1 : 1;
       const byDepth = [...squad].sort((a, c) => (sign * a.avg_xy[0]) - (sign * c.avg_xy[0]));
       const gkList = byDepth.slice(0, 1);
@@ -2580,7 +2816,9 @@ button, select, input, textarea { font: inherit; color: inherit; }
         const k = arr.length;
         arr.forEach((p, i) => {
           const yPos = k === 1 ? 0 : -23.5 + (i / (k - 1)) * 47.0;
-          nodes.push({ p, x: sideSign * xAbs, y: yPos, col });
+          const xm = sideSign * xAbs, ym = yPos;
+          const [px, py] = tf.toPx(xm, ym);
+          nodes.push({ p, x: xm, y: ym, px, py, col });
         });
       };
       placeLine(gkList, 47.0);
@@ -2590,42 +2828,39 @@ button, select, input, textarea { font: inherit; color: inherit; }
     }
     b._lineupNodes = nodes;
 
+    const avR = isPortraitMobile ? 23 : 21;
     for (const item of nodes) {
-      const { p, x, y, col } = item;
-      const [px, py] = tf.toPx(x, y);
+      const { p, px, py, col } = item;
       const isSel = p.track_id === state.selectedTrackId;
       const shirt = p.shirt_number || p.track_id;
 
       ctx.save();
       if (isSel) {
-        ctx.beginPath(); ctx.arc(px, py, 27, 0, Math.PI * 2);
-        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2.5; ctx.stroke();
+        ctx.beginPath(); ctx.arc(px, py, avR + 6, 0, Math.PI * 2);
+        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2.6; ctx.stroke();
       }
-      // Circular SofaScore Player Avatar Disc
-      ctx.beginPath(); ctx.arc(px, py, 21, 0, Math.PI * 2);
+      ctx.beginPath(); ctx.arc(px, py, avR, 0, Math.PI * 2);
       ctx.fillStyle = "#262c32"; ctx.fill();
-      ctx.lineWidth = 2.6; ctx.strokeStyle = col; ctx.stroke();
+      ctx.lineWidth = 2.8; ctx.strokeStyle = col; ctx.stroke();
 
       ctx.fillStyle = "#ffffff";
-      ctx.font = "800 13px sans-serif";
+      ctx.font = `800 ${isPortraitMobile ? 14.5 : 13}px sans-serif`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillText(String(shirt), px, py + 0.5);
 
-      // Exact SofaScore Rating Pill top-right of avatar
       const rTxt = (p.track_id === mvpId ? "★ " : "") + p.rating.toFixed(1);
-      ctx.font = "800 11px sans-serif";
+      ctx.font = `800 ${isPortraitMobile ? 12 : 11}px sans-serif`;
       const rw = ctx.measureText(rTxt).width + 10;
-      const rx = px + 11, ry = py - 24;
+      const rx = px + 11, ry = py - (avR + 4);
       ctx.fillStyle = sfRatingHex(p.rating);
-      ctx.beginPath(); ctx.roundRect(rx, ry, rw, 17, 4); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(rx, ry, rw, isPortraitMobile ? 19 : 17, 4); ctx.fill();
       ctx.fillStyle = p.rating >= 6.5 && p.rating < 7.0 ? "#111" : "#fff";
-      ctx.fillText(rTxt, rx + rw / 2, ry + 9);
+      ctx.fillText(rTxt, rx + rw / 2, ry + (isPortraitMobile ? 10 : 9));
 
-      // Short Player Name below avatar
       const nm = `${shirt} ${pShort(p)}`;
-      ctx.font = "700 11.5px sans-serif";
+      ctx.font = `700 ${isPortraitMobile ? 12.5 : 11.5}px sans-serif`;
       ctx.fillStyle = "#ecedef";
-      ctx.fillText(nm, px, py + 33);
+      ctx.fillText(nm, px, py + avR + 13);
       ctx.restore();
     }
   }
@@ -3757,14 +3992,14 @@ button, select, input, textarea { font: inherit; color: inherit; }
     $("camModeBadge").textContent = `${cam.confidence_tier} · ${cam.mean_pitch_coverage_pct}% FOV · ~${cam.mean_visible_players} Vis + 22p AI`;
 
     const v1 = $("video1"), v2 = $("video2"), stage = $("veoStage");
-    if (!IS_STATIC && bundle.meta.has_video1) {
+    if (canVideo1(bundle)) {
       $("videoCol").style.display = "";
       stage.classList.toggle("mode-2d", state.layoutMode === "2d");
-      const newSrc1 = `/api/clips/${encodeURIComponent(bundle.id)}/video1`;
+      const newSrc1 = bundle.meta.video1_url || `/api/clips/${encodeURIComponent(bundle.id)}/video1`;
       if (!v1.src.endsWith(newSrc1)) v1.src = newSrc1;
-      if (bundle.meta.has_video2) {
+      if (canVideo2(bundle)) {
         v2.style.display = "block";
-        v2.src = `/api/clips/${encodeURIComponent(bundle.id)}/video2`;
+        v2.src = bundle.meta.video2_url || `/api/clips/${encodeURIComponent(bundle.id)}/video2`;
       } else {
         v2.style.display = "none"; v2.removeAttribute("src");
       }
@@ -3803,13 +4038,13 @@ button, select, input, textarea { font: inherit; color: inherit; }
 
   function syncVideosToFrame(force = false) {
     const b = state.bundle;
-    if (!b || IS_STATIC || !b.meta.has_video1) return;
+    if (!canVideo1(b)) return;
     const t = (b.meta.video_start_s || 0) + state.frameFloat / b.meta.fps;
     const v1 = $("video1"), v2 = $("video2");
     if (force || Math.abs(v1.currentTime - t) > 0.18) {
       try { v1.currentTime = t; } catch (_) {}
     }
-    if (b.meta.has_video2 && (force || Math.abs(v2.currentTime - t) > 0.22)) {
+    if (canVideo2(b) && (force || Math.abs(v2.currentTime - t) > 0.22)) {
       try { v2.currentTime = t; } catch (_) {}
     }
   }
@@ -3821,7 +4056,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
     const b = state.bundle;
     if (state.playing && b) {
       const v1 = $("video1");
-      if (!IS_STATIC && b.meta.has_video1 && !v1.paused && v1.readyState >= 2) {
+      if (canVideo1(b) && !v1.paused && v1.readyState >= 2) {
         const relS = Math.max(0, v1.currentTime - (b.meta.video_start_s || 0));
         state.frameFloat = relS * b.meta.fps;
       } else {
@@ -3860,12 +4095,20 @@ button, select, input, textarea { font: inherit; color: inherit; }
     return unprojectVideoCanvasToPitch(Hpack, canvas, cx, cy);
   }
 
+  function updateCanvasTouchAction() {
+    const lockTouch = state.drawTool !== "select" || state.magnetMode;
+    const mode = lockTouch ? "none" : "manipulation";
+    if ($("pitchCanvas")) $("pitchCanvas").style.touchAction = mode;
+    if ($("videoOverlayCanvas")) $("videoOverlayCanvas").style.touchAction = mode;
+  }
+
   function findHitPlayer(canvas, e) {
     const b = state.bundle;
     if (!b) return null;
     const [cx, cy] = canvasEventCoords(canvas, e);
     const ent = getInterpolatedEntities(b, state.frameFloat);
-    let bestId = null, bestD = 24;
+    const isTouch = e.pointerType === "touch" || window.innerWidth <= 768;
+    let bestId = null, bestD = isTouch ? 40 : 24;
     if (canvas.id === "pitchCanvas") {
       const tf = pitchTransform(canvas, b.meta.pitch_length, b.meta.pitch_width, 24);
       for (const pl of ent.players) {
@@ -3880,7 +4123,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
         const pr = projectPitchToVideoCanvas(Hpack, canvas, pl.x, pl.y);
         if (!pr) continue;
         const d = Math.hypot(pr[0] - cx, pr[1] - cy);
-        if (d < 26 && d < bestD) { bestD = d; bestId = pl.tid; }
+        if (d < bestD) { bestD = d; bestId = pl.tid; }
       }
     }
     return bestId;
@@ -3978,6 +4221,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
       state.drawTool = btn.dataset.dtool;
       document.querySelectorAll("#drawToolBtns [data-dtool]").forEach((b) => b.classList.toggle("active", b === btn));
       if (state.drawTool !== "select" && state.playing) $("btnPlay").click();
+      updateCanvasTouchAction();
       renderPitchFrame();
     };
   });
@@ -4003,6 +4247,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
       document.querySelectorAll("#drawToolBtns [data-dtool]").forEach((b) => b.classList.toggle("active", b.dataset.dtool === "select"));
       if (state.playing) $("btnPlay").click();
     }
+    updateCanvasTouchAction();
   };
   $("btnResetMagnet").onclick = () => {
     state.dragOverrides = {};
@@ -4046,8 +4291,9 @@ button, select, input, textarea { font: inherit; color: inherit; }
       state.layoutMode = btn.dataset.layout;
       document.querySelectorAll("#layoutBtns [data-layout]").forEach((b) => b.classList.toggle("active", b === btn));
       const st = $("veoStage");
-      st.classList.toggle("mode-2d", state.layoutMode === "2d" || !state.bundle?.meta?.has_video1 || IS_STATIC);
-      st.classList.toggle("mode-video", state.layoutMode === "video" && state.bundle?.meta?.has_video1 && !IS_STATIC);
+      const hasV = canVideo1(state.bundle);
+      st.classList.toggle("mode-2d", state.layoutMode === "2d" || !hasV);
+      st.classList.toggle("mode-video", state.layoutMode === "video" && hasV);
     };
   });
 
@@ -4062,7 +4308,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 
   // ==================== TABS, TRANSPORT, FILTERS & SHOTMAP CLICKS ====================
   function switchTab(tabId) {
-    document.querySelectorAll(".sf-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+    document.querySelectorAll(".sf-tab-btn, .sf-mnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === tabId));
     if (tabId === "tabLineups") { renderFormationPitch(); renderPlayersTable(); }
     if (tabId === "tabStats") { renderAllStatistics(); renderTacticalBoard(); }
@@ -4071,7 +4317,9 @@ button, select, input, textarea { font: inherit; color: inherit; }
     if (tabId === "tabUpload") { renderLandmarkPicker(); renderVideoCalibCanvas(); renderRosterEditor(); }
     if (tabId === "tabDetails") renderPitchFrame();
   }
-  document.querySelectorAll(".sf-tab-btn").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+  document.querySelectorAll(".sf-tab-btn, .sf-mnav-btn").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+  window.addEventListener("resize", () => { if (state.bundle) renderFormationPitch(); });
+  updateCanvasTouchAction();
   $("btnJumpAllStats").onclick = () => switchTab("tabStats");
   $("btnOpenUpload").onclick = () => switchTab("tabUpload");
   $("btnEditRosterQuick").onclick = () => switchTab("tabUpload");
@@ -4091,11 +4339,9 @@ button, select, input, textarea { font: inherit; color: inherit; }
     const b = state.bundle;
     if (!b || !b._lineupNodes) return;
     const [px, py] = canvasEventCoords($("formationCanvas"), e);
-    const tf = pitchTransform($("formationCanvas"), b.meta.pitch_length, b.meta.pitch_width, 32);
-    let best = null, bestD = 30;
+    let best = null, bestD = 38;
     for (const n of b._lineupNodes) {
-      const [nx, ny] = tf.toPx(n.x, n.y);
-      const d = Math.hypot(nx - px, ny - py);
+      const d = Math.hypot(n.px - px, n.py - py);
       if (d < bestD) { bestD = d; best = n.p.track_id; }
     }
     if (best !== null) selectPlayer(best, true);
@@ -4122,11 +4368,11 @@ button, select, input, textarea { font: inherit; color: inherit; }
     if (state.frameFloat >= b.meta.n_frames - 1) state.frameFloat = 0;
     state.playing = !state.playing;
     $("btnPlay").innerHTML = state.playing ? "&#10074;&#10074; Pause" : "&#9654; Play";
-    if (!IS_STATIC && b.meta.has_video1) {
+    if (canVideo1(b)) {
       syncVideosToFrame(true);
       if (state.playing) {
         $("video1").playbackRate = state.speed; $("video1").play().catch(() => {});
-        if (b.meta.has_video2) { $("video2").playbackRate = state.speed; $("video2").play().catch(() => {}); }
+        if (canVideo2(b)) { $("video2").playbackRate = state.speed; $("video2").play().catch(() => {}); }
       } else {
         $("video1").pause(); $("video2").pause();
       }
