@@ -64,7 +64,7 @@ def run_desktop_app(
     build_dir: Path = Path("build"),
     host: str = "127.0.0.1",
     port: int = 0,
-    title: str = "OpenPitch Desktop — SofaScore & FotMob Pro Football Analytics",
+    title: str = "OpenPitch Desktop — SofaScore Match Center, Veo Analysebrett & AI Head Coach",
 ) -> int:
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -94,7 +94,7 @@ def run_desktop_app(
             width=1500,
             height=940,
             min_size=(1060, 700),
-            background_color="#12141a",
+            background_color="#000000",
             text_select=True,
         )
         bridge.attach_window(window)

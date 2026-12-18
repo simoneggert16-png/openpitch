@@ -369,6 +369,9 @@ def _infer_formation_and_roles(
         best_sse = float("inf")
         for i in range(2, max(3, n_out - 1)):
             for j in range(i + 1, n_out):
+                d_c, m_c, f_c = i, j - i, n_out - j
+                if n_out >= 9 and not (3 <= d_c <= 5 and 2 <= m_c <= 5 and 1 <= f_c <= 4):
+                    continue
                 g1, g2, g3 = xs[:i], xs[i:j], xs[j:]
                 if len(g1) == 0 or len(g2) == 0 or len(g3) == 0:
                     continue
@@ -910,7 +913,7 @@ def full_analytics(clip: Clip) -> dict:
                     last_duel_frame = f
 
     # 5. Physical Performance: 5 FIFA Speed Zones + High-Intensity Accelerations/Decelerations.
-    phys_max_mps = 10.4  # 37.4 km/h physiological football sprint ceiling
+    phys_max_mps = 9.7  # 34.9 km/h physiological football sprint ceiling
     kinetics = track_kinematics(clip, max_speed=phys_max_mps)
     sm_speed = smoothed_speed(clip, max_speed=phys_max_mps)
     sprint_df = sprints(clip)

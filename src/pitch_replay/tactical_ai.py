@@ -334,14 +334,28 @@ def estimate_offscreen_ghosts(
                     est_x = (w_past * px_p + w_fut * px_n + w_tac * tac_x) / w_sum
                     est_y = (w_past * py_p + w_fut * py_n + w_tac * tac_y) / w_sum
 
-                was_inside = _point_inside_convex(poly, est_x, est_y)
-                gx, gy = _push_outside_fov(poly, est_x, est_y, hl, hw, margin_m=1.8)
+                # Only emit an off-screen ghost if its genuine tactical formation position lies cleanly
+                # outside the camera FOV (never stack/clamp ghosts along the dashed FOV border line!)
+                if _point_inside_convex(poly, est_x, est_y):
+                    if _point_inside_convex(poly, tac_x, tac_y):
+                        continue
+                    gx, gy = float(np.clip(tac_x, -hl + 1.2, hl - 1.2)), float(np.clip(tac_y, -hw + 1.2, hw - 1.2))
+                    if _point_inside_convex(poly, gx, gy):
+                        continue
+                else:
+                    gx = float(np.clip(est_x, -hl + 1.2, hl - 1.2))
+                    gy = float(np.clip(est_y, -hw + 1.2, hw - 1.2))
+
+                # Enforce minimum 5.0m spatial separation from already-placed team players/ghosts (no stacking!)
+                if any(math.hypot(gx - px_e, gy - py_e) < 5.0 for px_e, py_e in full_pts_team[team]):
+                    continue
                 sigma = round(float(np.clip(1.3 + 1.05 * min_dt, 1.3, 9.2)), 1)
-                # Prefer slots whose natural position is genuinely outside the current FOV
-                team_candidates.append((1 if was_inside else 0, min_dt, sid, gx, gy, sigma, sl["role"]))
+                team_candidates.append((0, min_dt, sid, gx, gy, sigma, sl["role"]))
 
             team_candidates.sort(key=lambda item: (item[0], item[1]))
             for _, _, sid, gx, gy, sigma, r_str in team_candidates[:needed_ghosts]:
+                if any(math.hypot(gx - px_e, gy - py_e) < 4.8 for px_e, py_e in full_pts_team[team]):
+                    continue
                 frame_ghosts.append([int(sid), team_code, round(gx, 2), round(gy, 2), sigma, r_str])
                 full_pts_team[team].append((gx, gy))
                 sigmas_all.append(sigma)
@@ -742,4 +756,385 @@ def compute_ai_predictions_and_form(
             "key_findings": key_findings,
             "amateur_training_drills": drills,
         },
+        "scouting": compute_coach_and_scouting_dossier(
+            clip=clip,
+            teams_summary=teams_summary,
+            players_report=players_report,
+            events=events,
+            ghost_summary=ghost_summary,
+            sub_alerts=sub_alerts,
+            styles={"home": classify_style(th), "away": classify_style(ta)},
+        ),
+    }
+
+
+def compute_coach_and_scouting_dossier(
+    clip: Clip,
+    teams_summary: dict,
+    players_report: list[dict],
+    events: dict,
+    ghost_summary: dict,
+    sub_alerts: list[dict],
+    styles: dict[str, str],
+) -> dict:
+    """Build complete Veo/Wyscout-style Opponent & Own Team Scouting Dossier + AI Head Coach."""
+    fps = max(0.5, float(clip.meta.fps))
+    hl = float(clip.meta.pitch_length) / 2.0
+    p_by_id = {int(p["track_id"]): p for p in players_report}
+
+    # Index pass combinations and turnover frames from events
+    passes = events.get("passes", [])
+    shots = events.get("shots", [])
+    recoveries = events.get("recoveries", [])
+    duels = events.get("duels", [])
+
+    dossiers: dict[str, dict] = {}
+    for team in ("home", "away"):
+        opp = "away" if team == "home" else "home"
+        tm = teams_summary[team]
+        opp_tm = teams_summary[opp]
+        t_players = [p for p in players_report if p["team"] == team]
+        outfield = [p for p in t_players if p.get("tactical_role") != "GK"] or t_players
+
+        # 1. Key Playmaker (Build-up Hub) & Top Final-Third Threat
+        playmaker = max(
+            outfield,
+            key=lambda p: (
+                1.4 * float(p.get("progressive_passes", 0))
+                + 1.8 * float(p.get("line_breaking_passes", 0))
+                + 0.45 * float(p.get("passes_completed", 0))
+                + 25.0 * float(p.get("pass_xt", 0.0))
+                + 1.6 * float(p.get("key_passes", 0))
+            ),
+            default=None,
+        )
+        top_threat = max(
+            outfield,
+            key=lambda p: (
+                4.5 * float(p.get("xg", 0.0))
+                + 1.1 * float(p.get("shots", 0))
+                + 1.2 * float(p.get("key_passes", 0))
+                + 0.45 * float(p.get("box_touches", 0))
+                + 18.0 * float(p.get("carry_xt", 0.0))
+            ),
+            default=playmaker,
+        )
+
+        # 2. Top Directed Passing Combinations & Pressing Trigger
+        combo_counts: dict[tuple[int, int], dict] = {}
+        for pev in passes:
+            if pev["team"] == team and pev["completed"] and pev.get("receiver_id") is not None:
+                k = (int(pev["passer_id"]), int(pev["receiver_id"]))
+                c = combo_counts.setdefault(
+                    k, {"count": 0, "prog": 0, "xt": 0.0, "sample_frame": int(pev["frame"]), "sample_t_s": float(pev["t_s"])}
+                )
+                c["count"] += 1
+                if pev.get("progressive"):
+                    c["prog"] += 1
+                c["xt"] += float(pev.get("xt", 0.0))
+        top_combos = []
+        for (src_id, dst_id), info in sorted(
+            combo_counts.items(), key=lambda kv: (-kv[1]["count"], -kv[1]["xt"])
+        )[:5]:
+            sp, dp = p_by_id.get(src_id), p_by_id.get(dst_id)
+            top_combos.append(
+                {
+                    "source_id": src_id,
+                    "target_id": dst_id,
+                    "source_role": sp.get("tactical_role", "MF") if sp else "MF",
+                    "target_role": dp.get("tactical_role", "MF") if dp else "MF",
+                    "source_xy": sp.get("avg_xy", [0.0, 0.0]) if sp else [0.0, 0.0],
+                    "target_xy": dp.get("avg_xy", [0.0, 0.0]) if dp else [0.0, 0.0],
+                    "count": info["count"],
+                    "progressive_count": info["prog"],
+                    "xt": round(info["xt"], 3),
+                    "sample_frame": info["sample_frame"],
+                    "sample_t_s": round(info["sample_t_s"], 1),
+                }
+            )
+
+        # 3. Pressing Victims (players losing the ball under pressure / missed passes / lost duels)
+        bad_frames_by_tid: dict[int, list[dict]] = {}
+        for pev in passes:
+            if pev["team"] == team and not pev["completed"]:
+                bad_frames_by_tid.setdefault(int(pev["passer_id"]), []).append(
+                    {"frame": int(pev["frame"]), "t_s": round(float(pev["t_s"]), 1), "type": "Intercepted Pass", "xy": pev["start_xy"]}
+                )
+        for dev in duels:
+            loser_id = dev.get("away_track_id") if dev.get("winner_team") == "home" else dev.get("home_track_id")
+            if loser_id is not None and p_by_id.get(int(loser_id), {}).get("team") == team:
+                bad_frames_by_tid.setdefault(int(loser_id), []).append(
+                    {"frame": int(dev["frame"]), "t_s": round(float(dev["t_s"]), 1), "type": "Lost 1v1 Duel", "xy": dev["xy"]}
+                )
+
+        victims_sorted = sorted(
+            outfield,
+            key=lambda p: (
+                -(1.6 * float(p.get("turnovers", 0)) + 1.1 * float(p.get("duels_lost", 0)) + 0.8 * max(0, p.get("passes_attempted", 0) - p.get("passes_completed", 0))),
+                float(p.get("pass_accuracy_pct") or 100.0),
+            ),
+        )
+        pressing_victims = []
+        for vp in victims_sorted[:4]:
+            v_tid = int(vp["track_id"])
+            miss_p = max(0, int(vp.get("passes_attempted", 0)) - int(vp.get("passes_completed", 0)))
+            vuln_events = int(vp.get("turnovers", 0)) + int(vp.get("duels_lost", 0)) + miss_p
+            if vuln_events <= 0 and len(pressing_victims) >= 2:
+                continue
+            clips_v = bad_frames_by_tid.get(v_tid, [])[:3]
+            pressing_victims.append(
+                {
+                    "track_id": v_tid,
+                    "role": vp.get("tactical_role", "MF"),
+                    "rating": vp.get("rating", 6.5),
+                    "turnovers": int(vp.get("turnovers", 0)),
+                    "duels_lost": int(vp.get("duels_lost", 0)),
+                    "missed_passes": miss_p,
+                    "pass_accuracy_pct": vp.get("pass_accuracy_pct"),
+                    "avg_xy": vp.get("avg_xy", [0.0, 0.0]),
+                    "trigger_cue": f"Aggressive press on #{v_tid} ({vp.get('tactical_role', 'MF')}) on first touch — {int(vp.get('turnovers', 0))} turnovers & {miss_p} misplaced passes.",
+                    "video_clips": clips_v,
+                }
+            )
+
+        # 4. DEF - MID - ATT Line Chain Distances & Space-in-Behind
+        defs_x, mids_x, atts_x = [], [], []
+        # Orient depth along team's attacking direction using average X relative to GK/deepest line
+        xs_all = sorted(float(p["avg_xy"][0]) for p in outfield) if outfield else [0.0]
+        team_att_sign = 1 if (tm.get("formation") and sum(float(p["avg_xy"][0]) for p in t_players) <= 0) else -1
+        # Use attack_directions inferred from shot/pass progression when available
+        t_fwd_passes = [pev["end_xy"][0] - pev["start_xy"][0] for pev in passes if pev["team"] == team and pev.get("progressive")]
+        if t_fwd_passes:
+            team_att_sign = 1 if float(np.median(t_fwd_passes)) >= 0 else -1
+
+        for p in outfield:
+            ax = team_att_sign * float(p["avg_xy"][0])
+            r_code = p.get("tactical_role", "CM")
+            if r_code in ("CB", "LB", "RB", "DF"):
+                defs_x.append(ax)
+            elif r_code in ("ST", "LW", "RW", "FW"):
+                atts_x.append(ax)
+            else:
+                mids_x.append(ax)
+        if not defs_x and xs_all:
+            defs_x = [team_att_sign * xs_all[0]]
+        if not mids_x and xs_all:
+            mids_x = [float(np.median([team_att_sign * x for x in xs_all]))]
+        if not atts_x and xs_all:
+            atts_x = [max(team_att_sign * x for x in xs_all)]
+
+        d_line = float(np.mean(defs_x))
+        m_line = float(np.mean(mids_x))
+        a_line = float(np.mean(atts_x))
+        def_mid_gap = round(max(4.5, abs(m_line - d_line)), 1)
+        mid_att_gap = round(max(4.5, abs(a_line - m_line)), 1)
+        def_line_height = float(tm["shape"].get("mean_defensive_line_m") or round(d_line + hl, 1))
+        space_behind_m = round(float(np.clip(def_line_height - 5.5, 8.0, 48.0)), 1)
+
+        flanks = tm["attack_flanks"]
+        dom_flank = max(
+            (("Left Wing", flanks["left_pct"]), ("Central Half-Spaces", flanks["centre_pct"]), ("Right Wing", flanks["right_pct"])),
+            key=lambda kv: kv[1],
+        )
+        opp_flanks = opp_tm["attack_flanks"]
+        vuln_channel = max(
+            (("Right Defensive Flank", opp_flanks["left_pct"]), ("Central Zone 14", opp_flanks["centre_pct"]), ("Left Defensive Flank", opp_flanks["right_pct"])),
+            key=lambda kv: kv[1],
+        )
+        sw_space = float(ghost_summary.get("weak_side_switch_space_m", {}).get(opp, 13.0))
+        own_sw_space = float(ghost_summary.get("weak_side_switch_space_m", {}).get(team, 13.0))
+
+        pm_txt = f"#{playmaker['track_id']} ({playmaker['tactical_role']}, {playmaker['passes_completed']} passes, {playmaker['total_xt']:.2f} xT)" if playmaker else "central pivot"
+        th_txt = f"#{top_threat['track_id']} ({top_threat['tactical_role']}, {top_threat['shots']} shots, {top_threat['xg']:.2f} xG)" if top_threat else "lead forward"
+        vic_txt = f"#{pressing_victims[0]['track_id']} ({pressing_victims[0]['role']})" if pressing_victims else "wide fullback"
+        combo_txt = (
+            f"#{top_combos[0]['source_id']} → #{top_combos[0]['target_id']} ({top_combos[0]['count']}×)"
+            if top_combos
+            else "CB → CM buildup link"
+        )
+
+        matchplan_against = [
+            {
+                "phase": "1. Pressing & Out of Possession",
+                "headline": f"Cover-shadow {pm_txt} & trap {vic_txt}",
+                "detail": f"Block passing lane {combo_txt}. Force buildup toward {vic_txt} and jump aggressively on first touch ({tm['turnovers']} team turnovers recorded).",
+            },
+            {
+                "phase": "2. Attacking & In Possession",
+                "headline": f"Exploit {space_behind_m:.1f}m space-in-behind & {sw_space:.1f}m weak-side switch",
+                "detail": f"{tm['name']} holds a {def_line_height:.1f}m defensive line with {def_mid_gap:.1f}m DEF–MID spacing. Overload one side, then hit a fast diagonal switch or through-ball behind their {vuln_channel[0]}.",
+            },
+            {
+                "phase": "3. Offensive Transition (First 5s)",
+                "headline": f"Immediate vertical ball behind pushed-up {tm['formation']} block",
+                "detail": f"On ball recovery, attack the {def_mid_gap:.1f}m pocket between their midfield and back line before they reset their mid-block.",
+            },
+            {
+                "phase": "4. Rest-Defence & Counter-Protection",
+                "headline": f"Lock down {th_txt} & {dom_flank[0]} ({dom_flank[1]:.0f}%)",
+                "detail": f"{tm['name']} channels {dom_flank[1]:.0f}% of final-third attacks down {dom_flank[0]} targeting {th_txt}. Keep +1 cover defender on that channel.",
+            },
+        ]
+
+        self_plan = [
+            {
+                "phase": "1. Build-Up & Press Resistance",
+                "headline": f"Provide 2nd support angle around {vic_txt} & {pm_txt}",
+                "detail": f"Reduce the {tm['turnovers']} turnovers by dropping a midfielder within 10–12m of {vic_txt} instead of forcing isolated long passes.",
+            },
+            {
+                "phase": "2. Final-Third & Box Efficiency",
+                "headline": f"Use {own_sw_space:.1f}m weak-side switch to create central box shots",
+                "detail": f"Balance {dom_flank[0]} dominance ({dom_flank[1]:.0f}%) with fast switches to convert {tm['final_third_entries']} final-third entries into high-xG penalty-spot cutbacks ({tm['xg']:.2f} xG from {tm['shots']} shots).",
+            },
+            {
+                "phase": "3. Defensive Chain Compactness",
+                "headline": f"Keep DEF–MID ({def_mid_gap:.1f}m) & MID–ATT ({mid_att_gap:.1f}m) tight",
+                "detail": f"Maintain <=12m between defensive and midfield chains and protect {vuln_channel[0]} ({vuln_channel[1]:.0f}% of opponent entries).",
+            },
+            {
+                "phase": "4. Gegenpressing & Energy Management",
+                "headline": f"PPDA {tm['ppda'] if tm['ppda'] is not None else '—'} · {tm['counterpress_recoveries']} Gegenpress wins",
+                "detail": (
+                    sub_alerts[0]["recommendation"]
+                    if any(a["team"] == team for a in sub_alerts)
+                    else f"Sustain {tm['physical']['avg_meters_per_min']:.0f} m/min work-rate and 5-second counter-press rule after loss."
+                ),
+            },
+        ]
+
+        # Key timestamps playlist for this team (shots, key/line-break passes, high recoveries, turnovers)
+        playlist = []
+        for s in shots:
+            if s["team"] == team:
+                playlist.append({"frame": int(s["frame"]), "t_s": round(float(s["t_s"]), 1), "kind": "shot", "player_id": int(s["shooter_id"]), "label": f"Shot #{s['shooter_id']} ({s['xg']:.2f} xG)", "xy": s["xy"]})
+        for pev in passes:
+            if pev["team"] == team and pev["completed"] and (pev.get("key_pass") or pev.get("line_breaking") or pev.get("through_ball")):
+                tag = "Key Pass" if pev.get("key_pass") else ("Through-Ball" if pev.get("through_ball") else "Line-Break")
+                playlist.append({"frame": int(pev["frame"]), "t_s": round(float(pev["t_s"]), 1), "kind": "pass", "player_id": int(pev["passer_id"]), "label": f"{tag} #{pev['passer_id']}→#{pev['receiver_id']}", "xy": pev["start_xy"], "end_xy": pev["end_xy"]})
+        for rev in recoveries:
+            if rev["team"] == team and (rev.get("counterpress") or rev.get("high_recovery")):
+                playlist.append({"frame": int(rev["frame"]), "t_s": round(float(rev["t_s"]), 1), "kind": "press", "player_id": int(rev["track_id"]), "label": f"{'Gegenpress' if rev.get('counterpress') else 'High Recovery'} #{rev['track_id']}", "xy": rev["xy"]})
+        for vp in pressing_victims[:2]:
+            for vc in vp["video_clips"][:2]:
+                playlist.append({"frame": int(vc["frame"]), "t_s": vc["t_s"], "kind": "turnover", "player_id": vp["track_id"], "label": f"{vc['type']} #{vp['track_id']}", "xy": vc["xy"]})
+        playlist.sort(key=lambda item: item["t_s"])
+
+        dossiers[team] = {
+            "team": team,
+            "name": tm["name"],
+            "formation": tm["formation"],
+            "style": styles.get(team, "Balanced"),
+            "key_playmaker": (
+                {
+                    "track_id": int(playmaker["track_id"]),
+                    "role": playmaker["tactical_role"],
+                    "rating": playmaker["rating"],
+                    "touches": playmaker["touches"],
+                    "passes_completed": playmaker["passes_completed"],
+                    "pass_accuracy_pct": playmaker["pass_accuracy_pct"],
+                    "progressive_passes": playmaker["progressive_passes"],
+                    "line_breaking_passes": playmaker["line_breaking_passes"],
+                    "total_xt": playmaker["total_xt"],
+                    "avg_xy": playmaker["avg_xy"],
+                }
+                if playmaker
+                else None
+            ),
+            "top_threat": (
+                {
+                    "track_id": int(top_threat["track_id"]),
+                    "role": top_threat["tactical_role"],
+                    "rating": top_threat["rating"],
+                    "shots": top_threat["shots"],
+                    "xg": top_threat["xg"],
+                    "key_passes": top_threat["key_passes"],
+                    "box_touches": top_threat["box_touches"],
+                    "top_speed_kmh": top_threat["physical"]["top_speed_kmh"],
+                    "avg_xy": top_threat["avg_xy"],
+                }
+                if top_threat
+                else None
+            ),
+            "top_pass_combinations": top_combos,
+            "pressing_victims": pressing_victims,
+            "attack_dna": {
+                "left_pct": flanks["left_pct"],
+                "centre_pct": flanks["centre_pct"],
+                "right_pct": flanks["right_pct"],
+                "dominant_channel": dom_flank[0],
+                "dominant_pct": dom_flank[1],
+                "weak_side_space_m": own_sw_space,
+                "directness_long_ball_pct": round(
+                    100.0 * tm["pass_breakdown"]["long_30m_plus"] / max(1, tm["passes_completed"]), 1
+                ),
+                "final_third_entries": tm["final_third_entries"],
+                "box_entries": tm["penalty_box_entries"],
+            },
+            "defensive_chain": {
+                "defensive_line_height_m": round(def_line_height, 1),
+                "space_in_behind_m": space_behind_m,
+                "def_to_mid_m": def_mid_gap,
+                "mid_to_att_m": mid_att_gap,
+                "block_width_m": tm["shape"].get("mean_width_m") or 38.0,
+                "block_length_m": tm["shape"].get("mean_length_m") or round(def_mid_gap + mid_att_gap, 1),
+                "vulnerable_channel": vuln_channel[0],
+                "vulnerable_channel_pct": vuln_channel[1],
+                "ppda": tm["ppda"],
+            },
+            "matchplan_against": matchplan_against,
+            "self_improvement_plan": self_plan,
+            "tactical_playlist": playlist[:45],
+        }
+
+    # Individual Player Coach Cards (Top 16 active players across both teams)
+    player_cards = []
+    for p in sorted(players_report, key=lambda x: -x.get("observed_frames", 0))[:16]:
+        tid = int(p["track_id"])
+        p_clips = []
+        for s in shots:
+            if int(s["shooter_id"]) == tid:
+                p_clips.append({"frame": int(s["frame"]), "t_s": round(float(s["t_s"]), 1), "label": f"Shot ({s['xg']:.2f} xG)"})
+        for pev in passes:
+            if int(pev["passer_id"]) == tid and pev["completed"] and (pev.get("key_pass") or pev.get("line_breaking") or pev.get("progressive")):
+                p_clips.append({"frame": int(pev["frame"]), "t_s": round(float(pev["t_s"]), 1), "label": "Prog/Line-Break Pass"})
+        for rev in recoveries:
+            if int(rev["track_id"]) == tid and (rev.get("high_recovery") or rev.get("counterpress")):
+                p_clips.append({"frame": int(rev["frame"]), "t_s": round(float(rev["t_s"]), 1), "label": "High Recovery"})
+        p_clips.sort(key=lambda c: c["t_s"])
+
+        strength = (
+            f"{p['progressive_passes'] + p['line_breaking_passes']} progressive/line-breaking passes ({p['total_xt']:.2f} xT)"
+            if (p["progressive_passes"] + p["line_breaking_passes"]) >= 2
+            else (
+                f"{p['recoveries']} recoveries & {p['interceptions']} interceptions"
+                if (p["recoveries"] + p["interceptions"]) >= 2
+                else f"Peak {p['physical']['top_speed_kmh']:.1f} km/h · {p['touches']} touches"
+            )
+        )
+        focus_cue = (
+            f"Scan earlier before receiving under pressure ({p['turnovers']} turnovers)."
+            if p["turnovers"] >= 2
+            else (
+                f"Attack central penalty-box zones more aggressively ({p['box_touches']} box touches)."
+                if p["tactical_role"] in ("ST", "LW", "RW", "FW") and p["shots"] == 0
+                else "Maintain compact 10–12m vertical spacing with adjacent midfield line."
+            )
+        )
+        player_cards.append(
+            {
+                "track_id": tid,
+                "team": p["team"],
+                "role": p["tactical_role"],
+                "rating": p["rating"],
+                "strength": strength,
+                "coaching_cue": focus_cue,
+                "clips": p_clips[:4],
+            }
+        )
+
+    return {
+        "home": dossiers["home"],
+        "away": dossiers["away"],
+        "player_coaching": player_cards,
     }

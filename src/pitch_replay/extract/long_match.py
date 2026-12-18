@@ -321,15 +321,15 @@ class OpenVinoRFDetrDetector:
         turf_med_g = float(np.median(gray_c[eroded > 0])) if (eroded > 0).any() else 145.0
 
         bright_white = (
-            (gray_c >= max(158, int(turf_med_g + 16)))
-            & (hsv[:, :, 1] <= 98)
-            & (diff >= 16)
+            (gray_c >= max(168, int(turf_med_g + 24)))
+            & (hsv[:, :, 1] <= 88)
+            & (diff >= 22)
             & (eroded > 0)
         )
         mask = bright_white.astype(np.uint8) * 255
         for x1, y1, x2, y2, *_ in person_boxes:
-            ix1, iy1 = max(0, int(x1) - 3), max(0, int(y1) - 3)
-            ix2, iy2 = min(w, int(x2) + 3), min(h, int(y2) - 2)
+            ix1, iy1 = max(0, int(x1) - 4), max(0, int(y1) - 3)
+            ix2, iy2 = min(w, int(x2) + 4), min(h, int(y2) + 5)
             if ix2 > ix1 and iy2 > iy1:
                 mask[iy1:iy2, ix1:ix2] = 0
 
@@ -621,82 +621,126 @@ def estimate_ptz_homographies(
     grid_in_strict = np.asarray(grid_in_strict_list, dtype=bool)
     gy_flat, gx_flat = gy.ravel(), gx.ravel()
 
-    # Score visual chalk-line & turf likelihood on keyframes (every frame for short clips, every 2nd frame for long matches)
-    kf_stride = 1 if n <= 800 else 2
+    # Score visual chalk-line & turf likelihood on EVERY usable frame (fast with C scatter-min Viterbi!)
     obs_costs = np.zeros((n, S), dtype=np.float32)
+    dt_by_idx: dict[int, np.ndarray] = {}
+    obsuv_by_idx: dict[int, np.ndarray] = {}
 
     for idx, (f_idx, _) in enumerate(frames):
         if not usable_mask[idx]:
             continue
-        is_key = (idx % kf_stride == 0) or cut_flags[idx] or (idx == n - 1)
         turf, clines, _, _ = turf_cache[f_idx]
         is_t = turf[gy_flat, gx_flat] > 0
         t_out = (~grid_in_apron[:, is_t]).mean(axis=1) if is_t.any() else np.zeros(S)
         nt_in = (grid_in_strict[:, ~is_t]).mean(axis=1) if (~is_t).any() else np.zeros(S)
         c_vec = (t_out * 34.0 + nt_in * 38.0).astype(np.float64)
 
-        if is_key:
-            obs_yx = np.argwhere(clines > 0)
-            if len(obs_yx) >= 10:
-                inv = np.where(clines > 0, 0, 255).astype(np.uint8)
-                dt_o = np.minimum(cv2.distanceTransform(inv, cv2.DIST_L2, 3), 32.0 * f_scale) / f_scale
-                fwd_vec = np.fromiter(
-                    (float(dt_o[uv[:, 1], uv[:, 0]].mean()) for uv in proj_uv_list),
-                    dtype=np.float64,
-                    count=S,
+        obs_yx = np.argwhere(clines > 0)
+        if len(obs_yx) >= 10:
+            inv = np.where(clines > 0, 0, 255).astype(np.uint8)
+            dt_o = (np.minimum(cv2.distanceTransform(inv, cv2.DIST_L2, 3), 32.0 * f_scale) / f_scale).astype(np.float32)
+            dt_by_idx[idx] = dt_o
+            fwd_vec = np.fromiter(
+                (float(dt_o[uv[:, 1], uv[:, 0]].mean()) for uv in proj_uv_list),
+                dtype=np.float64,
+                count=S,
+            )
+            c_vec += fwd_vec * 1.15
+
+            if len(obs_yx) > 180:
+                obs_yx = obs_yx[np.random.default_rng(idx).choice(len(obs_yx), 180, replace=False)]
+            obs_uv = obs_yx[:, ::-1].astype(np.float32)
+            obsuv_by_idx[idx] = obs_uv
+
+            feet = [
+                (0.5 * (x1 + x2), float(y2))
+                for x1, y1, x2, y2, sc in person_boxes_by_frame.get(f_idx, [])
+                if sc >= 0.55 and y2 < sb_lim and turf[min(h - 1, int(y2)), min(w - 1, max(0, int(0.5 * (x1 + x2))))] > 0
+            ]
+            feet_arr = np.asarray(feet, dtype=np.float64) if feet else np.empty((0, 2))
+
+            k_top = min(S, 160)
+            top_idx = np.argpartition(c_vec, k_top - 1)[:k_top]
+            extra = np.full(S, 30.0 * 1.15, dtype=np.float64)
+            for s_i in top_idx:
+                uv_f = proj_uv_list[s_i].astype(np.float32)
+                d2 = np.min(
+                    (obs_uv[:, None, 0] - uv_f[None, :, 0]) ** 2
+                    + (obs_uv[:, None, 1] - uv_f[None, :, 1]) ** 2,
+                    axis=1,
                 )
-                c_vec += fwd_vec * 1.15
-
-                if len(obs_yx) > 180:
-                    obs_yx = obs_yx[np.random.default_rng(idx).choice(len(obs_yx), 180, replace=False)]
-                obs_uv = obs_yx[:, ::-1].astype(np.float32)
-
-                # Player on-turf feet penalty + exact reverse Chamfer on top-180 candidates
-                feet = [
-                    (0.5 * (x1 + x2), float(y2))
-                    for x1, y1, x2, y2, sc in person_boxes_by_frame.get(f_idx, [])
-                    if sc >= 0.55 and y2 < sb_lim and turf[min(h - 1, int(y2)), min(w - 1, max(0, int(0.5 * (x1 + x2))))] > 0
-                ]
-                feet_arr = np.asarray(feet, dtype=np.float64) if feet else np.empty((0, 2))
-
-                k_top = min(S, 180)
-                top_idx = np.argpartition(c_vec, k_top - 1)[:k_top]
-                extra = np.full(S, 30.0 * 1.15, dtype=np.float64)
-                for s_i in top_idx:
-                    uv_f = proj_uv_list[s_i].astype(np.float32)
-                    d2 = np.min(
-                        (obs_uv[:, None, 0] - uv_f[None, :, 0]) ** 2
-                        + (obs_uv[:, None, 1] - uv_f[None, :, 1]) ** 2,
-                        axis=1,
-                    )
-                    rev = float(np.mean(np.minimum(np.sqrt(d2) / f_scale, 32.0))) * 1.15
-                    ppen = 0.0
-                    if len(feet_arr) > 0:
-                        pxy = project(H_i2p_list[s_i], feet_arr)
-                        bad = (~np.isfinite(pxy).all(axis=1)) | (np.abs(pxy[:, 0]) > hl + 1.2) | (np.abs(pxy[:, 1]) > hw + 1.2)
-                        ppen = float(bad.sum()) * 16.0
-                    extra[s_i] = rev + ppen
-                c_vec += extra
-            obs_costs[idx] = c_vec.astype(np.float32)
-        else:
-            # Non-keyframe still enforces turf boundary + soft optical-flow propagation in Viterbi
-            obs_costs[idx] = (c_vec * 0.35).astype(np.float32)
+                rev = float(np.mean(np.minimum(np.sqrt(d2) / f_scale, 32.0))) * 1.15
+                ppen = 0.0
+                if len(feet_arr) > 0:
+                    pxy = project(H_i2p_list[s_i], feet_arr)
+                    bad = (~np.isfinite(pxy).all(axis=1)) | (np.abs(pxy[:, 0]) > hl + 1.2) | (np.abs(pxy[:, 1]) > hw + 1.2)
+                    ppen = float(bad.sum()) * 16.0
+                extra[s_i] = rev + ppen
+            c_vec += extra
+        obs_costs[idx] = c_vec.astype(np.float32)
 
         if progress and (idx % 100 == 0 or idx == n - 1):
             progress(idx + 1, n)
 
-    # 4. Fast Bounded-Window Viterbi within each usable shot segment!
+    # 4. Ultra-Fast C-Scatter Bounded-Window Viterbi + Continuous Sub-Degree Polish + Optical-Flow RTS Smoother!
     yaw_step_rad = math.radians(2.0)
     tilt_step_rad = math.radians(1.5)
     chosen_params = np.zeros((n, 3), dtype=np.float64)
 
-    # Precompute relative index offsets (-5..+5 yaw = +-10deg, -2..+2 tilt = +-3deg, -1..+1 focal) = 11x5x3 = 165 neighbours
     rel_offsets = [
         (dyi, dti, dfi)
         for dyi in range(-5, 6)
         for dti in range(-2, 3)
         for dfi in range(-1, 2)
     ]
+
+    # Extra halfway-line points (x = 0) to boost sub-pixel halfway-line lock when near midfield!
+    halfway_homog = np.column_stack([np.zeros(45), np.linspace(-hw, hw, 45), np.ones(45)])
+
+    def _polish_continuous(idx_f: int, y0: float, t0: float, f0: float) -> tuple[float, float, float, float]:
+        """Sub-degree continuous coordinate refinement against chalk distance transform + reverse Chamfer."""
+        dt_o = dt_by_idx.get(idx_f)
+        o_uv = obsuv_by_idx.get(idx_f)
+        if dt_o is None or o_uv is None or len(o_uv) < 16:
+            return y0, t0, f0, 0.15  # low chalk confidence -> trust optical flow in RTS smoother
+
+        pts_eval = np.vstack([homog_pts, halfway_homog]) if abs(y0) <= math.radians(24.0) else homog_pts
+
+        def eval_c(yc: float, tc: float, fc: float) -> float:
+            prior = 0.45 * (((yc - y0) / math.radians(2.2)) ** 2 + ((tc - t0) / math.radians(1.6)) ** 2 + ((fc - f0) / (130.0 * f_scale)) ** 2)
+            _, H_p2i = ptz_homography(w, h, yc, tc, fc, cam_pos=cam_pos)
+            pr = pts_eval @ H_p2i.T
+            vz = pr[:, 2] > 1e-3
+            if vz.sum() < 14:
+                return 1e6
+            uv = pr[vz, :2] / pr[vz, 2:3]
+            ix, iy = np.rint(uv[:, 0]).astype(int), np.rint(uv[:, 1]).astype(int)
+            in_i = (ix >= 4) & (ix < w - 4) & (iy >= 4) & (iy < sb_lim)
+            if in_i.sum() < 14:
+                return 1e6
+            fwd = float(dt_o[iy[in_i], ix[in_i]].mean())
+            vis = uv[in_i].astype(np.float32)
+            d2 = np.min((o_uv[:, None, 0] - vis[None, :, 0]) ** 2 + (o_uv[:, None, 1] - vis[None, :, 1]) ** 2, axis=1)
+            rev = float(np.mean(np.minimum(np.sqrt(d2) / f_scale, 32.0)))
+            return fwd + rev + prior
+
+        by, bt, bf = y0, t0, f0
+        best_sc = eval_c(by, bt, bf)
+        for sy, st, sf in ((0.55, 0.35, 34.0 * f_scale), (0.16, 0.10, 10.0 * f_scale)):
+            for dy in (-sy, 0.0, sy):
+                for dt_ in (-st, 0.0, st):
+                    for df in (-sf, 0.0, sf):
+                        if dy == 0.0 and dt_ == 0.0 and df == 0.0:
+                            continue
+                        cy = float(np.clip(by + math.radians(dy), math.radians(-66.0), math.radians(66.0)))
+                        ct = float(np.clip(bt + math.radians(dt_), math.radians(7.0), math.radians(27.0)))
+                        cf = float(np.clip(bf + df, 540.0 * f_scale, 2350.0 * f_scale))
+                        sc = eval_c(cy, ct, cf)
+                        if sc < best_sc:
+                            best_sc, by, bt, bf = sc, cy, ct, cf
+        # Measurement confidence weight in [0.2 .. 1.0] based on chalk line richness & low Chamfer residual
+        conf_w = float(np.clip((len(o_uv) / 95.0) * math.exp(-max(0.0, best_sc - 3.5) / 14.0), 0.18, 1.0))
+        return by, bt, bf, conf_w
 
     for seg in segments:
         if not seg.usable:
@@ -706,17 +750,16 @@ def estimate_ptz_homographies(
         dp = np.full((seg_len, S), 1e9, dtype=np.float64)
         back = np.zeros((seg_len, S), dtype=np.int32)
         dp[0] = obs_costs[a]
+        s_prev_ids = np.arange(S, dtype=np.int32)
 
         for t_loc in range(1, seg_len):
             g_idx = a + t_loc
             du, dv, sc_z = flow_du[g_idx], flow_dv[g_idx], flow_scale[g_idx]
 
-            # Predicted continuous next state for every previous state s_prev
             pred_yaw = states_arr[:, 0] - du / states_arr[:, 2]
             pred_tilt = states_arr[:, 1] - dv / states_arr[:, 2]
             pred_foc = states_arr[:, 2] * sc_z
 
-            # Center grid indices for predicted state
             c_yi = np.clip(np.rint((pred_yaw - yaw_grid[0]) / yaw_step_rad).astype(np.int32), 0, NY - 1)
             c_ti = np.clip(np.rint((pred_tilt - tilt_grid[0]) / tilt_step_rad).astype(np.int32), 0, NT - 1)
             c_fi = np.argmin(np.abs(focal_grid[None, :] - pred_foc[:, None]), axis=1).astype(np.int32)
@@ -724,7 +767,6 @@ def estimate_ptz_homographies(
             prev_dp = dp[t_loc - 1]
             cur_dp = np.full(S, 1e9, dtype=np.float64)
             cur_bk = np.zeros(S, dtype=np.int32)
-            s_prev_ids = np.arange(S, dtype=np.int32)
 
             for dyi, dti, dfi in rel_offsets:
                 nyi = c_yi + dyi
@@ -746,20 +788,11 @@ def estimate_ptz_homographies(
                 df_err = (states_arr[v_next, 2] - pred_foc[v_prev]) / (75.0 * f_scale)
                 cand_cost = prev_dp[v_prev] + 5.5 * (dy_err ** 2 + dt_err ** 2 + df_err ** 2)
 
-                # Scatter-min into cur_dp
-                order = np.argsort(cand_cost)
-                v_next_s = v_next[order]
-                v_prev_s = v_prev[order]
-                cand_s = cand_cost[order]
-                _, uniq_idx = np.unique(v_next_s, return_index=True)
-                u_next = v_next_s[uniq_idx]
-                u_cost = cand_s[uniq_idx]
-                u_prev = v_prev_s[uniq_idx]
-                better = u_cost < cur_dp[u_next]
-                if better.any():
-                    bn = u_next[better]
-                    cur_dp[bn] = u_cost[better]
-                    cur_bk[bn] = u_prev[better]
+                # O(N) C-level atomic scatter-min (zero sorting overhead!)
+                np.minimum.at(cur_dp, v_next, cand_cost)
+                hit = cand_cost == cur_dp[v_next]
+                if hit.any():
+                    cur_bk[v_next[hit]] = v_prev[hit]
 
             dp[t_loc] = cur_dp + obs_costs[g_idx]
             back[t_loc] = cur_bk
@@ -769,16 +802,52 @@ def estimate_ptz_homographies(
             path_s.append(int(back[t_loc, path_s[-1]]))
         path_s.reverse()
 
-        raw_params = states_arr[path_s]  # (seg_len, 3)
-        # Smooth continuous pan/tilt/zoom trajectory with zero-lag Gaussian/rolling kernel
-        if seg_len >= 5:
-            win = 5
-            ker = np.array([0.12, 0.24, 0.28, 0.24, 0.12], dtype=np.float64)
-            padded = np.pad(raw_params, ((2, 2), (0, 0)), mode="edge")
-            smoothed = sum(ker[k] * padded[k : k + seg_len] for k in range(win))
-            chosen_params[a : b + 1] = smoothed
+        # Sub-degree continuous coordinate polish on every frame with visible chalk markings
+        pol = np.zeros((seg_len, 3), dtype=np.float64)
+        meas_w = np.zeros(seg_len, dtype=np.float64)
+        for t_loc in range(seg_len):
+            y0, t0, f0 = states_arr[path_s[t_loc]]
+            by, bt, bf, cw = _polish_continuous(a + t_loc, float(y0), float(t0), float(f0))
+            pol[t_loc] = (by, bt, bf)
+            meas_w[t_loc] = cw
+
+        # Lag-Free Forward-Backward Optical-Flow Kalman RTS Smoother!
+        # Uses exact measured grass optical flow `(du, dv, scale)` as the kinematic transition
+        # so fast camera pans have ZERO lag while stationary/slow pans have ZERO grid jitter!
+        if seg_len >= 2:
+            q_var = np.array([math.radians(0.45) ** 2, math.radians(0.30) ** 2, (22.0 * f_scale) ** 2])
+            r_base = np.array([math.radians(0.55) ** 2, math.radians(0.40) ** 2, (32.0 * f_scale) ** 2])
+
+            xf = np.zeros((seg_len, 3), dtype=np.float64)
+            Pf = np.zeros((seg_len, 3), dtype=np.float64)
+            xp = np.zeros((seg_len, 3), dtype=np.float64)
+            Pp = np.zeros((seg_len, 3), dtype=np.float64)
+
+            xf[0] = pol[0]
+            Pf[0] = r_base / max(0.2, meas_w[0])
+            for t_loc in range(1, seg_len):
+                g_idx = a + t_loc
+                f_prev = max(450.0 * f_scale, xf[t_loc - 1, 2])
+                step_delta = np.array([
+                    -flow_du[g_idx] / f_prev,
+                    -flow_dv[g_idx] / f_prev,
+                    xf[t_loc - 1, 2] * (flow_scale[g_idx] - 1.0),
+                ])
+                xp[t_loc] = xf[t_loc - 1] + step_delta
+                Pp[t_loc] = Pf[t_loc - 1] + q_var
+                R_t = r_base / max(0.15, meas_w[t_loc])
+                K_gain = Pp[t_loc] / (Pp[t_loc] + R_t)
+                xf[t_loc] = xp[t_loc] + K_gain * (pol[t_loc] - xp[t_loc])
+                Pf[t_loc] = (1.0 - K_gain) * Pp[t_loc]
+
+            # Rauch-Tung-Striebel backward pass (zero phase lag!)
+            xs = xf.copy()
+            for t_loc in range(seg_len - 2, -1, -1):
+                C_rts = Pf[t_loc] / np.maximum(1e-12, Pp[t_loc + 1])
+                xs[t_loc] = xf[t_loc] + C_rts * (xs[t_loc + 1] - xp[t_loc + 1])
+            chosen_params[a : b + 1] = xs
         else:
-            chosen_params[a : b + 1] = raw_params
+            chosen_params[a : b + 1] = pol
 
     mappings: list[FrameMapping] = []
     for sid, seg in enumerate(segments):
@@ -871,23 +940,45 @@ def _fit_kit_classifier(
         bgr = frames_lookup.get(f_i)
         if bgr is None:
             continue
-        xm, ym = project(mappings[f_i].H, np.array([[0.5 * (row.x1 + row.x2), row.y2]]))[0]
-        if not (np.isfinite([xm, ym]).all() and abs(xm) <= hl + 1.2 and abs(ym) <= hw + 1.2):
+        h_img, w_img = bgr.shape[:2]
+        bh = float(row.y2 - row.y1)
+        if row.y1 <= 2.0 and bh < 14.0 and float(row.confidence) < 0.50:
             continue
-        g_med = turf_cache[f_i][2]
+        cx_px = 0.5 * ( float(row.x1) + float(row.x2) )
+        xm, ym = project(mappings[f_i].H, np.array([[cx_px, float(row.y2)]]))[0]
+        if not (np.isfinite([xm, ym]).all() and abs(xm) <= hl + 0.35 and abs(ym) <= hw - 0.35):
+            continue
+        turf_m, _, g_med, _ = turf_cache[f_i]
+        ix_c = min(w_img - 1, max(0, int(round(cx_px))))
+        iy_foot = min(h_img - 1, max(0, int(round(row.y2))))
+        iy_head = min(h_img - 1, max(0, int(round(row.y1))))
+        # Reject far-sideline bench substitutes/coaches standing against stadium wall/banners
+        # (never reject bottom-of-frame players whose feet overlap the TV scoreboard bar!)
+        if iy_foot < int(h_img * 0.835) and turf_m[iy_foot, ix_c] == 0:
+            continue
+        if ym <= -hw + 1.85 and (turf_m[iy_head, ix_c] == 0 or float(row.confidence) < 0.72):
+            continue
         jf = _extract_jersey_feature(bgr, (row.x1, row.y1, row.x2, row.y2), g_med)
         if jf is None:
             continue
         feat, med_bgr = jf
-        is_yellow_cand = bool(16.0 <= feat[3] <= 42.0 and feat[4] >= 60.0 and feat[2] >= 142.0 and feat[0] >= 112.0)
+        # Require yellow jersey to be markedly yellower & brighter than dry olive grass (prevents tiny distant grass-mixed crops from becoming fake referees)
+        is_yellow_cand = bool(
+            16.0 <= feat[3] <= 42.0
+            and feat[4] >= 80.0
+            and feat[2] >= max(154.0, float(g_med[2]) + 11.0)
+            and feat[0] >= 158.0
+        )
         records.append((f_i, float(row.x1), float(row.y1), float(row.x2), float(row.y2), float(row.confidence), float(xm), float(ym), feat, med_bgr, is_yellow_cand))
 
     if not records:
         return [], {"home_colour": "#ef4444", "away_colour": "#3b82f6"}
 
-    # Yellow is referee ONLY if < 14% of players wear yellow (otherwise one of the teams wears yellow kits!)
-    yellow_frac = sum(1 for r in records if r[10]) / len(records)
-    yellow_is_ref = yellow_frac < 0.14
+    # Yellow is referee ONLY if < 24% of confident interior pitch detections wear yellow (otherwise one team wears yellow!)
+    interior_recs = [r for r in records if r[5] >= 0.62 and abs(r[6]) <= hl - 1.5 and abs(r[7]) <= hw - 2.5]
+    ref_pool = interior_recs if len(interior_recs) >= 10 else records
+    yellow_frac = sum(1 for r in ref_pool if r[10]) / len(ref_pool)
+    yellow_is_ref = yellow_frac < 0.24
 
     non_ref_feats = np.array(
         [
@@ -961,14 +1052,14 @@ class PitchKalmanTracker:
             tr["missed"] += 1
 
         # 2. Hungarian optimal assignment in 2D pitch metres + role + jersey LAB distance
-        max_gate_m = 3.2 + 9.6 * self.dt  # covers up to 35 km/h sprints even at 1.5-2 Hz!
+        max_gate_m = 0.95 + 9.2 * self.dt  # physiological 33 km/h sprint ceiling + sub-metre foot jitter
         matched_tr: set[int] = set()
         matched_det: set[int] = set()
 
         if self.tracks and detections:
             cost = np.full((len(self.tracks), len(detections)), 1e6, dtype=np.float64)
             for ti, tr in enumerate(self.tracks):
-                allow_m = max_gate_m + min(3.5, 1.4 * (tr["missed"] - 1))
+                allow_m = max_gate_m + min(2.4, 1.05 * (tr["missed"] - 1))
                 for di, (dx, dy, dconf, drole, dlab) in enumerate(detections):
                     if (tr["role"] == "referee") != (drole == "referee"):
                         continue
@@ -1042,9 +1133,14 @@ class PitchKalmanTracker:
 
 
 def consolidate_squad_tracks(
-    frames_df: pd.DataFrame, fps: float, max_players_per_team: int = 14
+    frames_df: pd.DataFrame, fps: float, max_players_per_team: int = 24
 ) -> pd.DataFrame:
-    """Consolidate non-overlapping same-team 2D pitch tracklets across camera pans into squad IDs."""
+    """Link non-overlapping same-team 2D pitch tracklets ONLY when kinematically reachable.
+
+    Never force-merges unreachable tracklets across the pitch (eliminates teleportation
+    trails and artificial >35 km/h speed spikes). Also prunes isolated 1-frame low-confidence
+    spurious person detections.
+    """
     if frames_df.empty:
         return frames_df
     balls = frames_df.loc[frames_df.role == "ball"].copy()
@@ -1061,21 +1157,34 @@ def consolidate_squad_tracks(
             continue
 
         tracklets = []
-        for tid, grp in obs_sub.groupby("track_id", sort=False):
-            f_arr = grp.frame.to_numpy(dtype=int)
-            xy_arr = grp[["x", "y"]].to_numpy(dtype=float)
+        valid_raw_tids: set[int] = set()
+        for tid, grp_all in sub.groupby("track_id", sort=False):
+            grp_obs = grp_all.loc[grp_all.observed]
+            if grp_obs.empty:
+                continue
+            if len(grp_obs) == 1 and float(grp_obs.confidence.iloc[0]) < 0.52:
+                continue
+            valid_raw_tids.add(int(tid))
+            f_all = grp_all.frame.to_numpy(dtype=int)
+            f_obs = grp_obs.frame.to_numpy(dtype=int)
+            xy_obs = grp_obs[["x", "y"]].to_numpy(dtype=float)
             tracklets.append(
                 {
                     "tid": int(tid),
-                    "start_f": int(f_arr[0]),
-                    "end_f": int(f_arr[-1]),
-                    "n": len(f_arr),
-                    "frames": set(int(x) for x in f_arr),
-                    "start_xy": xy_arr[0],
-                    "end_xy": xy_arr[-1],
-                    "mean_xy": xy_arr.mean(axis=0),
+                    "span_start": int(f_all[0]),
+                    "span_end": int(f_all[-1]),
+                    "start_f": int(f_obs[0]),
+                    "end_f": int(f_obs[-1]),
+                    "n": len(f_obs),
+                    "start_xy": xy_obs[0],
+                    "end_xy": xy_obs[-1],
+                    "mean_xy": xy_obs.mean(axis=0),
                 }
             )
+        sub = sub.loc[sub.track_id.isin(valid_raw_tids)].copy()
+        if sub.empty:
+            continue
+
         tracklets.sort(key=lambda item: (-item["n"], item["start_f"]))
         slots: list[dict] = []
         tid_to_slot: dict[int, int] = {}
@@ -1084,47 +1193,70 @@ def consolidate_squad_tracks(
             best_slot = None
             best_cost = float("inf")
             for s_idx, sl in enumerate(slots):
-                if sl["frames"] & tr["frames"]:
+                # Strict non-interleaving temporal intervals (including 1-frame carried tails!)
+                if any(not (p[5] < tr["span_start"] or p[4] > tr["span_end"]) for p in sl["segments"]):
                     continue
-                if tr["start_f"] > sl["end_f"]:
-                    dt = (tr["start_f"] - sl["end_f"]) / max(0.5, fps)
-                    dist = float(np.linalg.norm(tr["start_xy"] - sl["end_xy"]))
-                elif tr["end_f"] < sl["start_f"]:
-                    dt = (sl["start_f"] - tr["end_f"]) / max(0.5, fps)
-                    dist = float(np.linalg.norm(sl["start_xy"] - tr["end_xy"]))
-                else:
-                    dt = 3.0
-                    dist = float(np.linalg.norm(tr["mean_xy"] - sl["sum_xy"] / sl["count"]))
+                prev_pts = [p for p in sl["segments"] if p[1] < tr["start_f"]]
+                next_pts = [p for p in sl["segments"] if p[0] > tr["end_f"]]
 
-                allowed = 3.5 + 8.5 * min(dt, 6.0) + 1.2 * max(0.0, dt - 6.0)
-                zone_dist = float(np.linalg.norm(tr["mean_xy"] - sl["sum_xy"] / sl["count"]))
-                cost = dist + 0.35 * zone_dist
-                if (dist <= allowed or len(slots) >= max_players_per_team) and cost < best_cost:
+                ok_link = True
+                edge_dists = []
+                if prev_pts:
+                    p_seg = max(prev_pts, key=lambda item: item[1])
+                    gap_p = tr["start_f"] - p_seg[1]
+                    dt_p = gap_p / max(0.5, fps)
+                    d_p = float(np.linalg.norm(tr["start_xy"] - p_seg[3]))
+                    # Consecutive / short-gap frames: strict sprint bound (zero jump trails or speed spikes!).
+                    # Long off-camera gaps (>3s, >=6 empty frames): re-link same tactical lane up to 28m.
+                    allow_p = (0.9 + 6.2 * dt_p) if dt_p <= 3.0 else min(28.0, 14.0 + 1.3 * (dt_p - 3.0))
+                    if d_p > allow_p:
+                        ok_link = False
+                    if dt_p > 3.0 and abs(float(tr["start_xy"][1] - p_seg[3][1])) > 11.5:
+                        ok_link = False
+                    edge_dists.append(d_p)
+                if next_pts and ok_link:
+                    n_seg = min(next_pts, key=lambda item: item[0])
+                    gap_n = n_seg[0] - tr["end_f"]
+                    dt_n = gap_n / max(0.5, fps)
+                    d_n = float(np.linalg.norm(n_seg[2] - tr["end_xy"]))
+                    allow_n = (0.9 + 6.2 * dt_n) if dt_n <= 3.0 else min(28.0, 14.0 + 1.3 * (dt_n - 3.0))
+                    if d_n > allow_n:
+                        ok_link = False
+                    if dt_n > 3.0 and abs(float(n_seg[2][1] - tr["end_xy"][1])) > 11.5:
+                        ok_link = False
+                    edge_dists.append(d_n)
+                if not ok_link:
+                    continue
+
+                slot_mean = sl["sum_xy"] / sl["count"]
+                if abs(float(tr["mean_xy"][1] - slot_mean[1])) > 14.0:
+                    continue
+                zone_dist = float(np.linalg.norm(tr["mean_xy"] - slot_mean))
+                cost = (min(edge_dists) if edge_dists else zone_dist) + 0.35 * zone_dist
+                if cost < best_cost:
                     best_cost = cost
                     best_slot = s_idx
 
+            seg_tuple = (
+                tr["start_f"],
+                tr["end_f"],
+                tr["start_xy"],
+                tr["end_xy"],
+                tr["span_start"],
+                tr["span_end"],
+            )
             if best_slot is None:
                 best_slot = len(slots)
                 slots.append(
                     {
-                        "frames": set(tr["frames"]),
-                        "start_f": tr["start_f"],
-                        "end_f": tr["end_f"],
-                        "start_xy": tr["start_xy"],
-                        "end_xy": tr["end_xy"],
+                        "segments": [seg_tuple],
                         "sum_xy": tr["mean_xy"] * tr["n"],
                         "count": tr["n"],
                     }
                 )
             else:
                 sl = slots[best_slot]
-                sl["frames"].update(tr["frames"])
-                if tr["start_f"] < sl["start_f"]:
-                    sl["start_f"] = tr["start_f"]
-                    sl["start_xy"] = tr["start_xy"]
-                if tr["end_f"] > sl["end_f"]:
-                    sl["end_f"] = tr["end_f"]
-                    sl["end_xy"] = tr["end_xy"]
+                sl["segments"].append(seg_tuple)
                 sl["sum_xy"] += tr["mean_xy"] * tr["n"]
                 sl["count"] += tr["n"]
 
@@ -1252,18 +1384,31 @@ def run_auto_long_extract(
         if t_ratio >= 0.24:
             candidate_frames.append((f_idx, bgr))
 
-    # Step 2: Multi-Scale Tiled RF-DETR detection on all usable pitch frames
-    dets = detector.detect_sampled(
-        candidate_frames,
-        turf_by_frame=pre_turf,
-        progress=(
-            lambda done, tot: progress(
-                f"Tiled RF-DETR ({detector.active_device}) detecting all players & ball", done, tot
+    # Step 2: Multi-Scale Tiled RF-DETR detection on all usable pitch frames (cached per clip window!)
+    det_cache_path = out_dir / ".raw_dets.parquet"
+    cache_meta_path = out_dir / ".raw_dets_meta.json"
+    want_meta = {"video": str(video), "first": first_src_f, "last": last_src_f, "stride": stride, "n": n}
+    dets = None
+    if det_cache_path.is_file() and cache_meta_path.is_file():
+        try:
+            if json.loads(cache_meta_path.read_text(encoding="utf-8")) == want_meta:
+                dets = pd.read_parquet(det_cache_path)
+        except Exception:
+            dets = None
+    if dets is None:
+        dets = detector.detect_sampled(
+            candidate_frames,
+            turf_by_frame=pre_turf,
+            progress=(
+                lambda done, tot: progress(
+                    f"Tiled RF-DETR ({detector.active_device}) detecting all players & ball", done, tot
+                )
             )
+            if progress
+            else None,
         )
-        if progress
-        else None,
-    )
+        dets.to_parquet(det_cache_path, index=False)
+        cache_meta_path.write_text(json.dumps(want_meta), encoding="utf-8")
 
     person_boxes_by_frame: dict[int, list[tuple[float, float, float, float, float]]] = {}
     if not dets.empty:
@@ -1290,17 +1435,25 @@ def run_auto_long_extract(
         else None,
     )
 
-    # Visible camera footprints per frame
+    # Visible camera footprints & per-frame 3x3 homographies (for live video AI overlay!)
     view_rows = []
     poly_by_frame: dict[int, np.ndarray] = {}
+    homog_stack = np.zeros((n, 3, 3), dtype=np.float32)
     for f, m in enumerate(mappings):
         if not m.usable or m.H is None:
             continue
+        homog_stack[f] = m.H.astype(np.float32)
         poly = visible_polygon(m.H, width_px, height_px, 105.0, 68.0)
         if poly is not None:
             poly_by_frame[f] = poly
             view_rows.append((f, poly.astype(np.float32).ravel()))
     view_df = pd.DataFrame(view_rows, columns=["frame", "polygon"]).astype({"frame": "int32"})
+    np.savez_compressed(
+        out_dir / "homographies.npz",
+        H_i2p=homog_stack,
+        width_px=np.int32(width_px),
+        height_px=np.int32(height_px),
+    )
 
     # Step 4: Foreground Jersey Clustering + 2D Pitch-Space Kalman Tracking
     if progress:
@@ -1330,21 +1483,42 @@ def run_auto_long_extract(
     ball_dets.attrs.update(pitch_length=105.0, pitch_width=68.0)
     ball = select_ball(ball_dets, mappings, eff_fps)
 
-    # Filter sideline-bench static ball false positives (|y| > 33.2m far away from nearest player)
+    # Filter sideline-bench static ball false positives (|y| > 33.2m) & 1-frame V-spike grass-glint outliers!
     if not ball.empty:
         ball = ball.loc[ball.y.abs() <= 33.2].copy()
         ball = ball.sort_values("frame").drop_duplicates("frame").reset_index(drop=True)
+        # V-spike Hampel filter: discard 1-frame spikes jumping >6.5m out and >6.5m back with no player within 2.2m
+        player_xy_by_f: dict[int, list[tuple[float, float]]] = {}
+        for r_p in final_rows:
+            if r_p[6]:  # observed player
+                player_xy_by_f.setdefault(int(r_p[0]), []).append((float(r_p[4]), float(r_p[5])))
+        b_list = list(ball.itertuples())
+        cleaned_b = []
+        for k, br in enumerate(b_list):
+            if 0 < k < len(b_list) - 1:
+                prv, nxt = b_list[k - 1], b_list[k + 1]
+                dt_tot = (int(nxt.frame) - int(prv.frame)) / eff_fps
+                if 0 < dt_tot <= 3.0 and float(br.confidence) < 0.48:
+                    alpha_k = (int(br.frame) - int(prv.frame)) / max(1, int(nxt.frame) - int(prv.frame))
+                    lin_x = float(prv.x) + alpha_k * (float(nxt.x) - float(prv.x))
+                    lin_y = float(prv.y) + alpha_k * (float(nxt.y) - float(prv.y))
+                    dev = math.hypot(float(br.x) - lin_x, float(br.y) - lin_y)
+                    p_near = player_xy_by_f.get(int(br.frame), [])
+                    near_d = min((math.hypot(px - float(br.x), py - float(br.y)) for px, py in p_near), default=99.0)
+                    if dev >= 6.0 and near_d > 2.2:
+                        continue  # drop false 1-frame grass-speck outlier!
+            cleaned_b.append(br)
+
         bridged_ball = []
         max_gap_f = max(2, int(round(1.6 * eff_fps)))
-        b_rows = list(ball.itertuples())
-        for idx_b, r in enumerate(b_rows):
+        for idx_b, r in enumerate(cleaned_b):
             bridged_ball.append((int(r.frame), float(r.x), float(r.y), bool(r.observed), float(r.confidence)))
-            if idx_b + 1 < len(b_rows):
-                nxt = b_rows[idx_b + 1]
+            if idx_b + 1 < len(cleaned_b):
+                nxt = cleaned_b[idx_b + 1]
                 gap = int(nxt.frame) - int(r.frame)
                 if 1 < gap <= max_gap_f and mappings[int(r.frame)].segment_id == mappings[int(nxt.frame)].segment_id:
                     dist_b = math.hypot(float(nxt.x) - float(r.x), float(nxt.y) - float(r.y))
-                    if dist_b / (gap / eff_fps) <= 34.0:
+                    if dist_b / (gap / eff_fps) <= 32.0:
                         for g_step in range(1, gap):
                             alpha = g_step / gap
                             gf = int(r.frame) + g_step
@@ -1353,7 +1527,7 @@ def run_auto_long_extract(
                                     gf,
                                     float(r.x) + alpha * (float(nxt.x) - float(r.x)),
                                     float(r.y) + alpha * (float(nxt.y) - float(r.y)),
-                                    True,  # ballistic in-segment bridge between two verified ball detections
+                                    True,
                                     round(0.5 * (float(r.confidence) + float(nxt.confidence)), 3),
                                 )
                             )

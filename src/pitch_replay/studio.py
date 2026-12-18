@@ -49,6 +49,49 @@ def _load_club_roster(folder: Path | None) -> dict:
     return {}
 
 
+def _load_coach_notes(folder: Path | None) -> list[dict]:
+    if folder is None:
+        return []
+    p = Path(folder) / "coach_notes.json"
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _load_homography_bundle(folder: Path | None, n_frames: int) -> dict | None:
+    """Load per-frame pitch->image 3x3 matrices `H_p2i` for live browser `<video>` AI overlay."""
+    if folder is None:
+        return None
+    p = Path(folder) / "homographies.npz"
+    if not p.is_file():
+        return None
+    try:
+        npz = np.load(p)
+        H_i2p = npz["H_i2p"]
+        w_px = int(npz["width_px"])
+        h_px = int(npz["height_px"])
+        p2i_list: list[list[float] | None] = []
+        limit = min(n_frames, len(H_i2p))
+        for i in range(limit):
+            m = H_i2p[i].astype(np.float64)
+            if np.abs(m).sum() < 1e-8:
+                p2i_list.append(None)
+                continue
+            inv = np.linalg.inv(m)
+            if abs(inv[2, 2]) > 1e-12:
+                inv = inv / inv[2, 2]
+            p2i_list.append([round(float(x), 5) for x in inv.ravel()])
+        while len(p2i_list) < n_frames:
+            p2i_list.append(None)
+        return {"width_px": w_px, "height_px": h_px, "H_p2i": p2i_list}
+    except Exception:
+        return None
+
+
 def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
     """Serialize a Clip + full SofaScore/FotMob analytics + AI Ghost frames into a UI bundle."""
     analytics = full_analytics(clip)
@@ -75,8 +118,8 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
         if ov_p.get("position"):
             p["tactical_role"] = ov_p["position"]
 
-    # Precompute smoothed km/h lookup per (frame, track_id).
-    sm = smoothed_speed(clip)
+    # Precompute smoothed km/h lookup per (frame, track_id) capped to physiological 34.9 km/h.
+    sm = smoothed_speed(clip, max_speed=9.7)
     speed_lookup = {
         (int(r.frame), int(r.track_id)): round(float(r.speed_mps) * 3.6, 1)
         for r in sm.itertuples()
@@ -114,6 +157,9 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
     has_video1 = bool(clip.meta.source_video and Path(clip.meta.source_video).is_file())
     cam2_vid = multicam.get("cam2_source_video") if multicam else None
     has_video2 = bool(cam2_vid and Path(cam2_vid).is_file())
+    folder_ref = getattr(clip, "_folder", None)
+    coach_notes = _load_coach_notes(folder_ref)
+    homography_pack = _load_homography_bundle(folder_ref, n_frames) if has_video1 else None
 
     return {
         "id": clip_id,
@@ -133,6 +179,8 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
             "usable": [1 if clip.usable(f) else 0 for f in range(n_frames)],
         },
         "roster": roster,
+        "coach_notes": coach_notes,
+        "homography": homography_pack,
         "running_hud": {
             "possession_home_pct": np.round(poss_shares[:, 0] * 100.0, 1).tolist(),
             "possession_away_pct": np.round(poss_shares[:, 1] * 100.0, 1).tolist(),
@@ -186,6 +234,7 @@ def export_static_report(
         bundle = build_web_bundle(clip, cid)
         bundle["meta"]["has_video1"] = False
         bundle["meta"]["has_video2"] = False
+        bundle["homography"] = None
         bundles[cid] = bundle
         order.append(cid)
 
@@ -344,8 +393,12 @@ class StudioState:
     def get_bundle(self, clip_id: str, folder: Path) -> dict:
         mtime = int((folder / "frames.parquet").stat().st_mtime_ns)
         roster_p = folder / "club_roster.json"
+        notes_p = folder / "coach_notes.json"
+        hom_p = folder / "homographies.npz"
         rmtime = int(roster_p.stat().st_mtime_ns) if roster_p.is_file() else 0
-        key = (clip_id, mtime ^ rmtime)
+        nmtime = int(notes_p.stat().st_mtime_ns) if notes_p.is_file() else 0
+        hmtime = int(hom_p.stat().st_mtime_ns) if hom_p.is_file() else 0
+        key = (clip_id, mtime ^ rmtime ^ nmtime ^ hmtime)
         with self.lock:
             if key in self.bundle_cache:
                 return self.bundle_cache[key]
@@ -772,6 +825,46 @@ def _make_handler(state: StudioState):
             parsed = urlparse(self.path)
             route = parsed.path
             qs = parse_qs(parsed.query)
+
+            m_notes = re.fullmatch(r"/api/clips/([^/]+)/annotations", route)
+            if m_notes:
+                cid = unquote(m_notes.group(1))
+                clips = discover_clips(state.build_dir)
+                if cid not in clips:
+                    self._send_json({"error": f"Unknown clip: {cid}"}, 404)
+                    return
+                try:
+                    body = self._read_json()
+                    folder = clips[cid]
+                    notes = _load_coach_notes(folder)
+                    action = body.get("action", "add")
+                    if action == "delete":
+                        note_id = str(body.get("id", ""))
+                        notes = [n for n in notes if str(n.get("id")) != note_id]
+                    elif action == "replace" and isinstance(body.get("notes"), list):
+                        notes = body["notes"][:100]
+                    else:
+                        entry = {
+                            "id": str(body.get("id") or uuid.uuid4().hex[:8]),
+                            "frame": int(body.get("frame", 0)),
+                            "t_s": round(float(body.get("t_s", 0.0)), 2),
+                            "title": str(body.get("title") or "Tactical Freeze-Frame").strip()[:120],
+                            "note": str(body.get("note") or "").strip()[:600],
+                            "tag": str(body.get("tag") or "tactic").strip()[:32],
+                            "shapes": body.get("shapes") if isinstance(body.get("shapes"), list) else [],
+                            "overrides": body.get("overrides") if isinstance(body.get("overrides"), dict) else {},
+                        }
+                        notes = [n for n in notes if str(n.get("id")) != entry["id"]]
+                        notes.append(entry)
+                        notes.sort(key=lambda x: float(x.get("t_s", 0.0)))
+                    (folder / "coach_notes.json").write_text(
+                        json.dumps(notes, indent=2) + "\n", encoding="utf-8"
+                    )
+                    bundle = state.get_bundle(cid, folder)
+                    self._send_json({"ok": True, "coach_notes": notes, "bundle": bundle})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
 
             m_roster = re.fullmatch(r"/api/clips/([^/]+)/roster", route)
             if m_roster:
