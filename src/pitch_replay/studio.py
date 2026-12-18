@@ -37,12 +37,43 @@ def _slugify(name: str) -> str:
     return s or f"clip-{int(time.time())}"
 
 
+def _load_club_roster(folder: Path | None) -> dict:
+    if folder is None:
+        return {}
+    p = Path(folder) / "club_roster.json"
+    if p.is_file():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
 def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
-    """Serialize a Clip + full SofaScore/FotMob analytics into a compact UI bundle."""
+    """Serialize a Clip + full SofaScore/FotMob analytics + AI Ghost frames into a UI bundle."""
     analytics = full_analytics(clip)
+    ghost_frames = getattr(clip, "_cached_ghost_frames", None) or []
+    roster = _load_club_roster(getattr(clip, "_folder", None))
     multicam = getattr(clip, "_multicam_meta", None) or load_multicam_meta(clip._folder)
     fps = clip.meta.fps
     n_frames = clip.meta.n_frames
+
+    # Apply persisted Amateur Club overrides (custom club names, colours, player names & shirt numbers)
+    home_name = roster.get("home_name") or clip.meta.home.name
+    away_name = roster.get("away_name") or clip.meta.away.name
+    home_col = roster.get("home_colour") or clip.meta.home.colour
+    away_col = roster.get("away_colour") or clip.meta.away.colour
+    analytics["teams"]["home"]["name"] = home_name
+    analytics["teams"]["away"]["name"] = away_name
+    analytics["teams"]["home"]["colour"] = home_col
+    analytics["teams"]["away"]["colour"] = away_col
+    custom_players = roster.get("players") or {}
+    for p in analytics.get("players", []):
+        ov_p = custom_players.get(str(p["track_id"])) or {}
+        p["display_name"] = ov_p.get("name") or f"Player #{p['track_id']}"
+        p["shirt_number"] = ov_p.get("number") or str(p["track_id"])
+        if ov_p.get("position"):
+            p["tactical_role"] = ov_p["position"]
 
     # Precompute smoothed km/h lookup per (frame, track_id).
     sm = smoothed_speed(clip)
@@ -93,14 +124,15 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
             "duration_s": round(n_frames / fps, 2) if fps > 0 else 0.0,
             "pitch_length": clip.meta.pitch_length,
             "pitch_width": clip.meta.pitch_width,
-            "home": {"name": clip.meta.home.name, "colour": clip.meta.home.colour},
-            "away": {"name": clip.meta.away.name, "colour": clip.meta.away.colour},
+            "home": {"name": home_name, "colour": home_col},
+            "away": {"name": away_name, "colour": away_col},
             "source": clip.meta.source,
             "video_start_s": clip.meta.video_start_s,
             "has_video1": has_video1,
             "has_video2": has_video2,
             "usable": [1 if clip.usable(f) else 0 for f in range(n_frames)],
         },
+        "roster": roster,
         "running_hud": {
             "possession_home_pct": np.round(poss_shares[:, 0] * 100.0, 1).tolist(),
             "possession_away_pct": np.round(poss_shares[:, 1] * 100.0, 1).tolist(),
@@ -108,6 +140,7 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
             "passes_away": pass_cum[:, 1].astype(int).tolist(),
         },
         "frames": frames_out,
+        "ghost_frames": ghost_frames,
         "polygons": polygons,
         "dual_polygons": multicam.get("dual_polygons", {}) if multicam else {},
         "analytics": analytics,
@@ -310,7 +343,9 @@ class StudioState:
 
     def get_bundle(self, clip_id: str, folder: Path) -> dict:
         mtime = int((folder / "frames.parquet").stat().st_mtime_ns)
-        key = (clip_id, mtime)
+        roster_p = folder / "club_roster.json"
+        rmtime = int(roster_p.stat().st_mtime_ns) if roster_p.is_file() else 0
+        key = (clip_id, mtime ^ rmtime)
         with self.lock:
             if key in self.bundle_cache:
                 return self.bundle_cache[key]
@@ -608,7 +643,7 @@ def _make_handler(state: StudioState):
                         break
                     try:
                         self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         break
                     remaining -= len(chunk)
 
@@ -737,6 +772,37 @@ def _make_handler(state: StudioState):
             parsed = urlparse(self.path)
             route = parsed.path
             qs = parse_qs(parsed.query)
+
+            m_roster = re.fullmatch(r"/api/clips/([^/]+)/roster", route)
+            if m_roster:
+                cid = unquote(m_roster.group(1))
+                clips = discover_clips(state.build_dir)
+                if cid not in clips:
+                    self._send_json({"error": f"Unknown clip: {cid}"}, 404)
+                    return
+                try:
+                    body = self._read_json()
+                    folder = clips[cid]
+                    existing = _load_club_roster(folder)
+                    for k in ("home_name", "away_name", "home_colour", "away_colour"):
+                        if k in body and body[k]:
+                            existing[k] = str(body[k]).strip()
+                    if isinstance(body.get("players"), dict):
+                        p_map = existing.setdefault("players", {})
+                        for tid_str, p_info in body["players"].items():
+                            if isinstance(p_info, dict):
+                                cur_p = p_map.setdefault(str(tid_str), {})
+                                for pk in ("name", "number", "position"):
+                                    if pk in p_info:
+                                        cur_p[pk] = str(p_info[pk]).strip()
+                    (folder / "club_roster.json").write_text(
+                        json.dumps(existing, indent=2) + "\n", encoding="utf-8"
+                    )
+                    bundle = state.get_bundle(cid, folder)
+                    self._send_json({"ok": True, "roster": existing, "bundle": bundle})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
 
             if route == "/api/upload/file":
                 # Raw streaming upload: /api/upload/file?session_id=...&slot=cam1&filename=...&start_s=0&end_s=15

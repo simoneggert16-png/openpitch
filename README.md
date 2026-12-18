@@ -13,14 +13,16 @@ Turn broadcast clips, tripod sideline recordings, two-camera setups, or open tra
 
 ## Key Capabilities
 
-### 1. SofaScore & FotMob Pro Match Center (`pitch-replay studio`)
-- **Browser Video Upload (1-Camera or 2-Camera):** Drag-and-drop one `.mp4` clip (wide broadcast / single tripod) or two `.mp4` clips (left-half + right-half tripods, or main + opposite-side camera).
-- **Interactive Browser Homography Calibrator:** Click 4+ pitch landmarks on the reference diagram and video keyframe with **live projected green pitch wireframe overlay** and leave-one-out metre error validation before launching RF-DETR extraction.
-- **60 fps 2D Tactical Replay + Synchronized Video:** Toggle nearest-player **Space Control (`C`)**, **Defensive Lines (`D`)**, **Player Trails (`T`)**, **Convex Team Shape (`S`)**, **Camera FOV Outlines (`V`)**, **Density / xT Heatmaps (`H`)**, and **`km/h` Speed / `#ID + Role` / `Rating ★` Labels (`L`)**.
+### 1. 1:1 SofaScore Match Center & Native Desktop App (`OpenPitch.exe` / `pitch-replay studio`)
+- **Authentic SofaScore Dark Theme & 5 Match Views:** `Details` (Win Probability bar, Attack Momentum wave, 60 fps 2D Pitch + synchronized `<video>` + AI Off-Screen Ghost toggle, Incidents, MOTM & 5-axis Attribute Radar), `Lineups & Ratings` (formation pitch with SofaScore square rating badges + 23-column squad table), `Statistics (55+)` (with `ALL / 1ST / 2ND` period filters & 6 category tabs), `AI Predictions, Form & Tactics`, and `Amateur Club & Video Analyzer` (custom club names, kit colors, real player names & shirt numbers saved to `club_roster.json`).
+- **1-Click Zero-Calibration 3D-PTZ Auto-Analyze (`long_match.py`):** Automatically calibrates single-camera press-box / tripod videos (30–90 min) via a physical 3D PTZ pinhole camera model aligned to MAD-filtered white chalk lines & Lucas-Kanade grass optical-flow Viterbi smoothing, runs hardware-accelerated **OpenVINO Multi-Scale Tiled RF-DETR** + **2D Pitch-Space Kalman Tracking**, and clusters foreground jersey kits + referee.
+- **Browser Video Upload (1-Camera or 2-Camera) & Landmark Calibrator:** Drag-and-drop one or two `.mp4` clips and click 4+ pitch landmarks with live projected green pitch wireframe validation.
+- **60 fps 2D Tactical Replay + Synchronized Video:** Toggle **AI Off-Screen Ghost Players (`G`)**, **Space Control (`C`)**, **Defensive Lines (`D`)**, **Player Trails (`T`)**, **Convex Team Shape (`S`)**, **Camera FOV Outlines (`V`)**, **Density / xT Heatmaps (`H`)**, and **`km/h` Speed / `Name + Pos` / `Rating` Labels (`L`)**.
 - **Standalone Static HTML Match Reports (`pitch-replay report`):** Export any analyzed match or multi-clip collection as a single self-contained `.html` file with zero server required.
 
-### 2. Single-Camera & Dual-Camera Spatial-Temporal Fusion (`multicam.py`)
-- **Single-Camera Coverage Diagnostics:** Tracks the exact visible pitch polygon (`view.parquet`) per frame, reporting visible pitch coverage `%` and gating rear-margin-dependent metrics (such as off-screen defensive lines) so single-camera clips never fabricate unseen data.
+### 2. AI Off-Screen 22-Player Estimator, Match Predictions & Dual-Camera Fusion (`tactical_ai.py` & `multicam.py`)
+- **Single-Camera Coverage & AI Off-Screen Ghost Reconstruction:** Because a typical broadcast camera shows ~35–55% of the pitch where weak-side defenders and goalkeepers are often hidden, `OpenPitch` separates measured `observed` statistics from an explicit **22-Player Off-Screen State-Space Estimator** (`ghost_frames`, with bidirectional kinematic decay, ball-coupled formation attractors, strict camera-FOV boundary exclusion, and uncertainty radius `sigma_m`).
+- **AI Match Forecast, Form/Fatigue & Amateur Coach:** Live Poisson-xG + xT **Win / Draw / Loss Probability** timeline, **Next-5-Minute Goal Threat** & flank vulnerability, rolling work-rate (`m/min`) & **Fatigue Drop %** substitution alerts, and auto-prescribed **Amateur Club Training Drills**.
 - **Dual-Camera Fusion (`pitch-replay fuse` / `extract --video2`):**
   - **Automatic Sub-Frame Motion Sync:** Aligns Camera 2 to Camera 1's timeline (`offset_s`) by minimizing cross-camera ball and overlapping-zone player discrepancy when no manual offset is supplied.
   - **Automatic Kit & Side Alignment:** Detects and reconciles swapped `home`/`away` cluster labels between cameras via spatial overlap voting and kit RGB fallback.
@@ -109,7 +111,7 @@ uv run --extra extract pitch-replay render build/match_1cam -o build/side_by_sid
 ## Architecture & Scientific Honesty
 
 - **Strict Visibility & Coverage Contract:** Unobserved / carried positions draw faded and never inflate speed, sprint, hull, or pass statistics. Single-camera clips measure visible tracks **while in view** and explicitly report camera pitch coverage `%`. Combining two calibrated cameras via `multicam.py` expands visible coverage up to the full 105×68 m pitch.
-- **Clean Open-Source Licensing (MIT, Zero GPL Python Imports):** Neither the core viewer, Web Studio, nor the RF-DETR + ByteTrack extraction pipeline imports any GPL/AGPL Python library. `imageio-ffmpeg` runs FFmpeg as an external subprocess for H.264 `.mp4` encoding; optional user-installed Ultralytics adapters remain strictly opt-in. See [docs/dependencies.md](docs/dependencies.md), [docs/extract.md](docs/extract.md), and [docs/tracking-format.md](docs/tracking-format.md).
+- **Clean Open-Source Licensing (MIT, Zero GPL Python Imports):** Neither the core viewer, Web Studio, nor the RF-DETR extraction pipeline imports any GPL/AGPL Python library. `imageio-ffmpeg` runs FFmpeg as a separate program (external subprocess) for H.264 `.mp4` encoding so GPL boundaries remain clean and no GPL code is linked or redistributed in the Python package; optional user-installed Ultralytics adapters remain strictly opt-in. See [docs/dependencies.md](docs/dependencies.md), [docs/extract.md](docs/extract.md), and [docs/tracking-format.md](docs/tracking-format.md).
 
 ---
 

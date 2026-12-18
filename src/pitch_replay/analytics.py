@@ -29,6 +29,11 @@ from .stats import (
     sprints,
     track_kinematics,
 )
+from .tactical_ai import (
+    compute_ai_predictions_and_form,
+    compute_player_radars,
+    estimate_offscreen_ghosts,
+)
 from .tracking import Clip
 
 # Empirical Karun Singh 12x8 Expected Threat (xT) pitch surface (attacking left -> right).
@@ -739,7 +744,10 @@ def full_analytics(clip: Clip) -> dict:
 
     # 3. Detect Shot Attempts / Goal-Mouth Danger & assign Key Passes.
     last_shot_frame = -9999
-    cooldown_frames = max(4, int(round(1.5 * fps)))
+    cooldown_frames = max(4, int(round(3.5 * fps)))
+    shot_spd_min = 11.5 if fps >= 5.0 else 13.8
+    shot_cone_y = 7.2 if fps >= 5.0 else 5.6
+    shot_max_dist = 33.0 if fps >= 5.0 else 28.5
     for sp in spells:
         role = sp["role"]
         sign = directions[role]
@@ -750,7 +758,7 @@ def full_analytics(clip: Clip) -> dict:
         sx, sy = sp["end_xy"]
         goal_x = sign * (length / 2.0)
         dist_goal = math.hypot(goal_x - sx, sy)
-        if dist_goal > 34.0:
+        if dist_goal > shot_max_dist:
             continue
 
         # Check ball velocity vector in release window [f_rel - 1 .. f_rel + 4].
@@ -760,11 +768,11 @@ def full_analytics(clip: Clip) -> dict:
                 continue
             spd, vx, vy = ball_speed_by_frame[f_chk]
             bx, by = ball_by_frame[f_chk]
-            if spd >= 11.5 and sign * vx > 5.0:
+            if spd >= shot_spd_min and sign * vx > 5.5:
                 t_to_goal = (goal_x - bx) / vx if abs(vx) > 1e-5 else 999.0
-                if 0.0 <= t_to_goal <= 3.2:
+                if 0.0 <= t_to_goal <= 2.8:
                     y_at_goal = by + vy * t_to_goal
-                    if abs(y_at_goal) <= 7.5:
+                    if abs(y_at_goal) <= shot_cone_y:
                         if best_burst is None or spd > best_burst[0]:
                             best_burst = (spd, bx, by, y_at_goal, f_chk)
 
@@ -1078,7 +1086,7 @@ def full_analytics(clip: Clip) -> dict:
 
     players_report = []
     mvp_player = None
-    scale_dur = max(1.0, usable_duration_s / 60.0)
+    raw_perf_scores: dict[int, float] = {}
 
     for tid, ps in sorted(p_stats.items()):
         phys = physical_by_track[tid]
@@ -1091,54 +1099,103 @@ def full_analytics(clip: Clip) -> dict:
         p_cmp = ps["passes_completed"]
         p_acc = round(100.0 * p_cmp / p_att, 1) if p_att > 0 else None
 
-        # SofaScore / FotMob-inspired multi-pillar player rating [3.0 .. 10.0], baseline 6.5.
-        att_bonus = (
-            2.4 * ps["xg"]
-            + 0.45 * ps["shots"]
-            + 0.55 * ps["key_passes"]
-            + 0.14 * ps["box_touches"]
-            + 4.5 * ps["carry_xt"]
+        # Normalize per player's OWN observed active minutes so 30s clips & 90m matches share identical SofaScore scale!
+        obs_sec = obs_frames / fps if fps > 0 else 60.0
+        obs_min = max(0.50, obs_sec / 60.0)
+        # Linear rate scale anchored at 4 observed minutes (= 1.0 unit), gently damped for very short <1m clips
+        norm_div = max(0.75, 0.45 + 0.55 * (obs_min / 3.5))
+
+        # Positional line weights (SofaScore role-specific weighting)
+        is_gk = role_code == "GK"
+        is_df = role_code in ("CB", "LB", "RB", "DF")
+        is_fw = role_code in ("ST", "LW", "RW", "FW")
+        w_att = 1.38 if is_fw else (0.55 if is_gk else (0.78 if is_df else 1.05))
+        w_pas = 1.18 if not (is_fw or is_gk) else (0.85 if is_fw else 0.90)
+        w_def = 1.35 if is_df else (1.20 if is_gk else (0.78 if is_fw else 1.05))
+
+        att_raw = (
+            3.2 * ps["xg"]
+            + 0.55 * ps["shots"]
+            + 0.72 * ps["key_passes"]
+            + 0.22 * ps["box_touches"]
+            + 0.08 * ps["final_third_touches"]
+            + 6.2 * ps["carry_xt"]
         )
-        pass_bonus = (
-            0.09 * p_cmp
-            + 0.22 * ps["progressive_passes"]
-            + 0.28 * ps["line_breaking_passes"]
-            + 0.20 * ps["deep_completions"]
-            + 0.15 * ps["switches_of_play"]
-            + 5.0 * ps["pass_xt"]
-            + 0.16 * ps["progressive_carries"]
+        acc_bonus = (
+            0.35 * ((p_acc - 74.0) / 16.0)
+            if (p_acc is not None and p_att >= 3)
+            else 0.0
         )
-        def_bonus = (
-            0.26 * ps["interceptions"]
-            + 0.18 * ps["recoveries"]
-            + 0.18 * ps["high_recoveries"]
-            + 0.22 * ps["counterpress_recoveries"]
-            + 0.24 * ps["duels_won"]
-            + 0.10 * ps["pressing_actions"]
+        pass_raw = (
+            0.14 * p_cmp
+            + 0.34 * ps["progressive_passes"]
+            + 0.42 * ps["line_breaking_passes"]
+            + 0.30 * ps["deep_completions"]
+            + 0.24 * ps["switches_of_play"]
+            + 6.8 * ps["pass_xt"]
+            + 0.26 * ps["progressive_carries"]
+            + max(-0.28, min(0.42, acc_bonus * norm_div))
+        )
+        duel_tot = ps["duels_won"] + ps["duels_lost"]
+        duel_eff = (
+            0.28 * ((ps["duels_won"] / duel_tot) - 0.48) * min(duel_tot, 6)
+            if duel_tot >= 2
+            else 0.0
+        )
+        def_raw = (
+            0.38 * ps["interceptions"]
+            + 0.28 * ps["recoveries"]
+            + 0.26 * ps["high_recoveries"]
+            + 0.34 * ps["counterpress_recoveries"]
+            + 0.32 * ps["duels_won"]
+            + 0.14 * ps["pressing_actions"]
+            + duel_eff
         )
         phys_bonus = min(
-            0.45,
-            0.08 * phys["sprints"]
-            + 0.04 * (phys["accelerations_high"] + phys["decelerations_high"])
-            + 0.002 * (phys["hsr_plus_sprint_m"] / scale_dur),
+            0.55,
+            0.09 * (phys["sprints"] / max(1.0, obs_min * 0.6))
+            + 0.04 * ((phys["accelerations_high"] + phys["decelerations_high"]) / max(1.0, obs_min * 0.8))
+            + 0.18 * math.tanh((phys["meters_per_min"] - 78.0) / 45.0),
         )
-        negatives = (
-            0.20 * ps["turnovers"]
-            + 0.16 * (p_att - p_cmp)
-            + 0.15 * ps["duels_lost"]
+        neg_raw = (
+            0.34 * ps["turnovers"]
+            + 0.24 * (p_att - p_cmp)
+            + 0.22 * ps["duels_lost"]
         )
 
-        # Smooth saturation around 6.5 so short clips & full matches both produce natural 5.4-9.6 ratings.
-        net = att_bonus + pass_bonus + def_bonus + phys_bonus - negatives
-        rating = 6.5 + 3.1 * math.tanh(net / (2.4 + 0.35 * scale_dur))
-        rating = round(float(np.clip(rating, 3.0, 10.0)), 1)
+        att_bonus = (w_att * att_raw) / norm_div
+        pass_bonus = (w_pas * pass_raw) / norm_div
+        def_bonus = (w_def * def_raw) / norm_div
+        negatives = neg_raw / norm_div
+        net = att_bonus + pass_bonus + def_bonus + max(-0.15, phys_bonus) - negatives
+        raw_perf_scores[tid] = net
+
+        # Itemized SofaScore +/- contribution breakdown pills
+        contribs = []
+        if ps["xg"] >= 0.05 or ps["shots"] > 0:
+            contribs.append({"label": f"{ps['shots']} Shots ({ps['xg']:.2f} xG)", "delta": round((w_att * (3.2 * ps["xg"] + 0.55 * ps["shots"])) / norm_div, 2)})
+        if ps["key_passes"] > 0:
+            contribs.append({"label": f"{ps['key_passes']} Key Passes", "delta": round((w_att * 0.72 * ps["key_passes"]) / norm_div, 2)})
+        if ps["progressive_passes"] + ps["line_breaking_passes"] > 0:
+            n_pr = ps["progressive_passes"] + ps["line_breaking_passes"]
+            contribs.append({"label": f"{n_pr} Prog / Line-Brk Passes", "delta": round((w_pas * (0.34 * ps["progressive_passes"] + 0.42 * ps["line_breaking_passes"])) / norm_div, 2)})
+        if p_cmp >= 3:
+            contribs.append({"label": f"{p_cmp}/{p_att} Passes ({p_acc}%)", "delta": round((w_pas * 0.14 * p_cmp) / norm_div, 2)})
+        if ps["recoveries"] + ps["interceptions"] > 0:
+            contribs.append({"label": f"{ps['recoveries']} Recov · {ps['interceptions']} Int", "delta": round((w_def * (0.28 * ps["recoveries"] + 0.38 * ps["interceptions"])) / norm_div, 2)})
+        if ps["duels_won"] > 0:
+            contribs.append({"label": f"{ps['duels_won']}/{duel_tot} Duels Won", "delta": round((w_def * 0.32 * ps["duels_won"]) / norm_div, 2)})
+        if phys["sprints"] > 0 or phys["top_speed_kmh"] >= 23.0:
+            contribs.append({"label": f"Peak {phys['top_speed_kmh']:.1f} km/h · {phys['sprints']} Sprints", "delta": round(max(0.05, phys_bonus), 2)})
+        if ps["turnovers"] > 0 or (p_att - p_cmp) > 0:
+            contribs.append({"label": f"{ps['turnovers']} Turnovers · {p_att - p_cmp} Miss Passes", "delta": round(-negatives, 2)})
 
         _, cx, cy = player_centroids.get(tid, (team, 0.0, 0.0))
         entry = {
             **ps,
             "tactical_role": role_code,
             "observed_frames": obs_frames,
-            "observed_seconds": round(obs_frames / fps, 1),
+            "observed_seconds": round(obs_sec, 1),
             "avg_xy": [round(cx, 2), round(cy, 2)],
             "pass_accuracy_pct": p_acc,
             "pass_xt": round(ps["pass_xt"], 4),
@@ -1148,9 +1205,10 @@ def full_analytics(clip: Clip) -> dict:
             "possession_s": round(ps["possession_s"], 1),
             "xg": round(ps["xg"], 3),
             "physical": phys,
-            "rating": rating,
+            "rating": 6.7,
+            "rating_contributions": contribs,
             "rating_breakdown": {
-                "base": 6.5,
+                "base": 6.7,
                 "attacking": round(att_bonus, 2),
                 "progression": round(pass_bonus, 2),
                 "defending": round(def_bonus, 2),
@@ -1159,16 +1217,38 @@ def full_analytics(clip: Clip) -> dict:
             },
         }
         players_report.append(entry)
-        if mvp_player is None or (
-            entry["rating"],
-            entry["total_xt"] + entry["xg"],
-            entry["touches"],
-        ) > (
-            mvp_player["rating"],
-            mvp_player["total_xt"] + mvp_player["xg"],
-            mvp_player["touches"],
-        ):
-            mvp_player = entry
+
+    # Second pass: blend absolute SofaScore action quality (60%) + match-relative z-score spread (40%)
+    # so every match has authentic SofaScore rating dispersion (e.g. 5.6 .. 9.3, mean ~6.8-7.0)!
+    if players_report:
+        vals = np.array([raw_perf_scores[p["track_id"]] for p in players_report], dtype=float)
+        # Weight stats distribution by log(1 + observed_frames) so 2-frame cameos don't skew squad mean/std
+        weights = np.array([math.log1p(p["observed_frames"]) for p in players_report], dtype=float)
+        w_mean = float(np.average(vals, weights=weights))
+        w_std = float(math.sqrt(np.average((vals - w_mean) ** 2, weights=weights)))
+        for entry in players_report:
+            net_v = raw_perf_scores[entry["track_id"]]
+            abs_rating = 6.68 + 2.55 * math.tanh((net_v - 1.25) / 2.40)
+            if len(players_report) >= 6 and w_std > 0.08:
+                z = float(np.clip((net_v - w_mean) / w_std, -1.95, 2.65))
+                # Shrink brief cameos (<15% of median observed frames) gently toward 6.6 baseline
+                med_obs = float(np.median([p["observed_frames"] for p in players_report]))
+                cameo_w = min(1.0, entry["observed_frames"] / max(4.0, 0.22 * med_obs))
+                rel_rating = 6.82 + 0.74 * z * (0.45 + 0.55 * cameo_w)
+                blended = 0.22 * abs_rating + 0.78 * rel_rating
+            else:
+                blended = abs_rating
+            entry["rating"] = round(float(np.clip(blended, 3.0, 10.0)), 1)
+            if mvp_player is None or (
+                entry["rating"],
+                entry["total_xt"] + entry["xg"],
+                entry["touches"],
+            ) > (
+                mvp_player["rating"],
+                mvp_player["total_xt"] + mvp_player["xg"],
+                mvp_player["touches"],
+            ):
+                mvp_player = entry
 
     players_report.sort(key=lambda item: (-item["rating"], -item["total_xt"], item["track_id"]))
 
@@ -1363,6 +1443,41 @@ def full_analytics(clip: Clip) -> dict:
 
         pass_xt_sum = sum(p["pass_xt"] for p in t_players)
         carry_xt_sum = sum(p["carry_xt"] for p in t_players)
+        shots_on = sum(1 for s in t_shots if s["on_target_trajectory"])
+        shots_blk = sum(1 for s in t_shots if s["blockers_in_cone"] > 0)
+        shots_in_box = sum(
+            1
+            for s in t_shots
+            if sign * s["xy"][0] >= length / 2.0 - 16.5 and abs(s["xy"][1]) <= 20.16
+        )
+        big_chances = sum(1 for s in t_shots if s["xg"] >= 0.22)
+        opp_shots_on = sum(
+            1 for s in shot_events if s["team"] == opp and s["on_target_trajectory"]
+        )
+        clearances = sum(
+            1
+            for p in t_cmp
+            if sign * p["start_xy"][0] <= -length / 2.0 + 18.0 and p["length_m"] >= 16.0
+        )
+        opp_half_passes = sum(1 for p in t_cmp if sign * p["end_xy"][0] > 0.0)
+        corner_zone_actions = sum(
+            1
+            for p in t_cmp
+            if sign * p["start_xy"][0] >= length / 2.0 - 14.0 and abs(p["start_xy"][1]) >= 22.0
+        )
+        total_carry_m = round(sum(p["carry_distance_m"] for p in t_players), 1)
+        hsr_only_m = round(
+            sum(
+                p["physical"]["zones_distance_m"]["hsr_19_8_25_2_kmh"]
+                for p in t_players
+            ),
+            1,
+        )
+        avg_m_per_min = (
+            round(float(np.mean([p["physical"]["meters_per_min"] for p in t_players if p["physical"]["meters_per_min"] > 0])), 1)
+            if any(p["physical"]["meters_per_min"] > 0 for p in t_players)
+            else 0.0
+        )
 
         teams_summary[team] = {
             "name": getattr(clip.meta, team).name,
@@ -1379,19 +1494,33 @@ def full_analytics(clip: Clip) -> dict:
                 round(float(spaces.mean() * 100.0), 1) if len(spaces) else None
             ),
             "xg": round(sum(s["xg"] for s in t_shots), 3),
+            "big_chances": big_chances,
             "xt": round(pass_xt_sum + carry_xt_sum, 4),
             "pass_xt": round(pass_xt_sum, 4),
             "carry_xt": round(carry_xt_sum, 4),
             "shots": len(t_shots),
-            "shots_on_target_trajectory": sum(
-                1 for s in t_shots if s["on_target_trajectory"]
+            "shots_on_target_trajectory": shots_on,
+            "shots_off_target": max(0, len(t_shots) - shots_on),
+            "shots_blocked": shots_blk,
+            "shots_inside_box": shots_in_box,
+            "shots_outside_box": max(0, len(t_shots) - shots_in_box),
+            "avg_shot_distance_m": (
+                round(float(np.mean([s["distance_m"] for s in t_shots])), 1)
+                if t_shots
+                else None
             ),
+            "peak_shot_speed_kmh": (
+                round(max(s["ball_speed_kmh"] for s in t_shots), 1) if t_shots else None
+            ),
+            "gk_saves_est": opp_shots_on,
+            "corner_zone_actions": corner_zone_actions,
             "key_passes": sum(p["key_passes"] for p in t_players),
             "passes_completed": len(t_cmp),
             "passes_attempted": len(t_passes),
             "pass_accuracy_pct": (
                 round(100.0 * len(t_cmp) / len(t_passes), 1) if t_passes else None
             ),
+            "opposition_half_passes": opp_half_passes,
             "pass_breakdown": {
                 "forward": sum(1 for p in t_cmp if p["direction"] == "forward"),
                 "lateral": sum(1 for p in t_cmp if p["direction"] == "lateral"),
@@ -1407,6 +1536,7 @@ def full_analytics(clip: Clip) -> dict:
             "crosses": sum(p["crosses"] for p in t_players),
             "deep_completions": sum(p["deep_completions"] for p in t_players),
             "carries": len(t_carries),
+            "carry_distance_m": total_carry_m,
             "progressive_carries": sum(p["progressive_carries"] for p in t_players),
             "final_third_entries": sum(1 for p in t_cmp if p["into_final_third"])
             + sum(1 for c in t_carries if c["into_final_third"]),
@@ -1425,6 +1555,7 @@ def full_analytics(clip: Clip) -> dict:
                 else None
             ),
             "interceptions": sum(p["interceptions"] for p in t_players),
+            "clearances": clearances,
             "duels_won": t_duels_won,
             "duels_total": t_duels_won + t_duels_lost,
             "duels_won_pct": (
@@ -1447,6 +1578,8 @@ def full_analytics(clip: Clip) -> dict:
             },
             "physical": {
                 "total_distance_m": total_dist,
+                "avg_meters_per_min": avg_m_per_min,
+                "hsr_distance_m": hsr_only_m,
                 "hsr_plus_sprint_distance_m": hsr_dist,
                 "sprint_distance_m": sprint_dist,
                 "sprints": sum(p["physical"]["sprints"] for p in t_players),
@@ -1461,6 +1594,76 @@ def full_analytics(clip: Clip) -> dict:
             "xt_heatmap_8x12": np.round(xt_grid_team[team], 4).tolist(),
         }
 
+    events_bundle = {
+        "shots": shot_events,
+        "passes": pass_events,
+        "carries": carry_events,
+        "recoveries": recovery_events,
+        "duels": duel_events,
+    }
+
+    # 11. Period-split SofaScore statistics (p1 = first half of clip, p2 = second half of clip)
+    mid_t = duration_s / 2.0
+    mid_f = n_frames // 2
+
+    def _period_slice(t_lo: float, t_hi: float, f_lo: int, f_hi: int) -> dict:
+        p_own = owners.iloc[f_lo:f_hi].owner_role.value_counts()
+        p_tot = int(p_own.sum())
+        out = {}
+        for team in ("home", "away"):
+            p_ps = [p for p in pass_events if p["team"] == team and t_lo <= p["t_s"] < t_hi]
+            p_cm = [p for p in p_ps if p["completed"]]
+            p_cr = [c for c in carry_events if c["team"] == team and t_lo <= c["t_s"] < t_hi]
+            p_sh = [s for s in shot_events if s["team"] == team and t_lo <= s["t_s"] < t_hi]
+            p_rc = [r for r in recovery_events if r["team"] == team and t_lo <= r["t_s"] < t_hi]
+            p_dw = sum(1 for d in duel_events if t_lo <= d["t_s"] < t_hi and d["winner_team"] == team)
+            p_dt = sum(1 for d in duel_events if t_lo <= d["t_s"] < t_hi)
+            out[team] = {
+                "possession_pct": round(100.0 * float(p_own.get(team, 0)) / p_tot, 1) if p_tot else 50.0,
+                "xg": round(sum(s["xg"] for s in p_sh), 3),
+                "xt": round(sum(p["xt"] for p in p_cm) + sum(c["xt"] for c in p_cr), 4),
+                "shots": len(p_sh),
+                "shots_on_target_trajectory": sum(1 for s in p_sh if s["on_target_trajectory"]),
+                "big_chances": sum(1 for s in p_sh if s["xg"] >= 0.22),
+                "passes_completed": len(p_cm),
+                "passes_attempted": len(p_ps),
+                "pass_accuracy_pct": round(100.0 * len(p_cm) / len(p_ps), 1) if p_ps else None,
+                "progressive_passes": sum(1 for p in p_cm if p["progressive"]),
+                "line_breaking_passes": sum(1 for p in p_cm if p["line_breaking"]),
+                "key_passes": sum(1 for p in p_cm if p["key_pass"]),
+                "progressive_carries": sum(1 for c in p_cr if c["progressive"]),
+                "final_third_entries": sum(1 for p in p_cm if p["into_final_third"]) + sum(1 for c in p_cr if c["into_final_third"]),
+                "penalty_box_entries": sum(1 for p in p_cm if p["into_box"]) + sum(1 for c in p_cr if c["into_box"]),
+                "ball_recoveries": len(p_rc),
+                "high_recoveries": sum(1 for r in p_rc if r["high_recovery"]),
+                "counterpress_recoveries": sum(1 for r in p_rc if r["counterpress"]),
+                "interceptions": sum(1 for r in p_rc if r["interception"]),
+                "duels_won": p_dw,
+                "duels_won_pct": round(100.0 * p_dw / p_dt, 1) if p_dt else None,
+            }
+        return out
+
+    periods_summary = {
+        "p1_label": f"1ST (0–{int(round(mid_t / 60))}')" if duration_s >= 180 else f"1ST (0–{int(round(mid_t))}s)",
+        "p2_label": f"2ND ({int(round(mid_t / 60))}–{int(round(duration_s / 60))}')" if duration_s >= 180 else f"2ND ({int(round(mid_t))}–{int(round(duration_s))}s)",
+        "p1": _period_slice(0.0, mid_t + 1e-6, 0, mid_f),
+        "p2": _period_slice(mid_t + 1e-6, duration_s + 1.0, mid_f, n_frames),
+    }
+
+    # 12. AI Off-Screen Ghost Estimator, 5-Axis Radars, Win Predictions & Form/Fatigue Engine
+    ghost_frames, ghost_summary = estimate_offscreen_ghosts(
+        clip, players_report, formations, directions, owners
+    )
+    clip._cached_ghost_frames = ghost_frames
+    radars = compute_player_radars(players_report, duration_s)
+    ai_bundle = compute_ai_predictions_and_form(
+        clip, teams_summary, players_report, events_bundle, momentum_timeline, ghost_summary
+    )
+    for p in players_report:
+        tid = int(p["track_id"])
+        p["radar"] = radars.get(tid, {"attacking": 65, "technical": 65, "tactical": 65, "defending": 65, "physical": 65})
+        p["form"] = ai_bundle["player_form"].get(tid, {"trend": "steady", "fatigue_drop_pct": 0.0})
+
     return {
         "meta": {
             "source": clip.meta.source,
@@ -1474,6 +1677,9 @@ def full_analytics(clip: Clip) -> dict:
             "camera": cam_diag,
         },
         "teams": teams_summary,
+        "periods": periods_summary,
+        "ghost_summary": ghost_summary,
+        "ai": ai_bundle,
         "ball_pitch_thirds": ball_thirds,
         "momentum_timeline": momentum_timeline,
         "mvp": (
@@ -1491,11 +1697,5 @@ def full_analytics(clip: Clip) -> dict:
         ),
         "players": players_report,
         "passing_networks": passing_networks,
-        "events": {
-            "shots": shot_events,
-            "passes": pass_events,
-            "carries": carry_events,
-            "recoveries": recovery_events,
-            "duels": duel_events,
-        },
+        "events": events_bundle,
     }

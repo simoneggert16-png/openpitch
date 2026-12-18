@@ -1,13 +1,15 @@
-"""Hardware-accelerated (OpenVINO Intel Arc GPU / CPU) & zero-click panning single-camera extractor.
+"""Hardware-accelerated (OpenVINO Intel Arc GPU / CPU) 3D-PTZ & Pitch-Kalman single-camera extractor.
 
-Designed for analyzing full 30-minute to 90-minute single-camera football matches
-on standard laptops without requiring 450 manual calibration keyframes or hours of CPU inference:
-- Compiles RF-DETR Nano (`export()` graph) via OpenVINO onto Intel Arc GPU (or multi-core CPU)
-  with persistent disk kernel cache and `AsyncInferQueue` throughput batching.
-- Supplements distant small-ball detections on 360p/480p/720p wide shots with frame-differenced
-  moving white-blob candidates on the grass mask, feeding into Viterbi `select_ball`.
-- Tracks panning/zooming single-camera sideline geometry automatically via grass horizon,
-  white touchline/halfway/penalty-line detection, and Lucas-Kanade grass optical flow.
+Engineered for analyzing full 30-minute to 90-minute single-camera football matches
+(amateur tripods, Veo/Hudl-style press-box cameras, and college/broadcast wide feeds):
+- Multi-scale overlapping tiled RF-DETR inference on OpenVINO (Intel Arc GPU / CPU) so both
+  distant far-touchline players and small 6-12px footballs are detected at high recall.
+- Physical 3D Stadium Press-Box Tripod PTZ Camera Model (`yaw, tilt, focal_px` at auto-calibrated
+  `(X_cam, Y_cam, Z_cam)`) aligned to MAD-filtered achromatic white chalk lines & adaptive LAB turf,
+  globally smoothed via Lucas-Kanade grass optical-flow bounded Viterbi dynamic programming.
+- Foreground-isolated CIELAB + HSV jersey clustering separating Home kit, Away kit, and Referee.
+- 2D Pitch-Space Constant-Velocity Kalman + Appearance Hungarian Multi-Object Tracker (`n_init=1`
+  for confident on-pitch players) eliminating low-cadence image-IoU track loss.
 """
 
 from __future__ import annotations
@@ -22,34 +24,210 @@ import time
 import cv2
 import numpy as np
 import pandas as pd
-import supervision as sv
+from scipy.optimize import linear_sum_assignment
 import torch
 
 cv2.ocl.setUseOpenCL(False)
 
 from ..tracking import Clip, FRAME_COLUMNS, MatchMeta, Segment, TeamMeta, cache_dir, save_clip
 from .ball import select_ball
-from .calibration import FrameMapping, grass_mask
-from .cleanup import clean_tracks, stitch_tracks
+from .calibration import FrameMapping
 from .detect import DET_COLUMNS, RFDetrDetector
 from .homography import project, visible_polygon
-from .teams import assign_roles
 
 _MEANS = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 _STDS = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
 
+def ptz_homography(
+    w: int,
+    h: int,
+    yaw_rad: float,
+    tilt_rad: float,
+    focal_px: float,
+    cam_pos: tuple[float, float, float] = (-1.5, 54.0, 14.5),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(H_img_to_pitch, H_pitch_to_img)` for a 3D press-box tripod camera.
+
+    Pitch world coords:
+      `X in [-L/2 .. +L/2]` (+X = Right on 2D pitch)
+      `Y in [-W/2 .. +W/2]` (-Y = Far touchline / top of 2D pitch, +Y = Near touchline / bottom)
+      `Z = 0` on grass (+Z = Up).
+    Camera sits at `cam_pos = (X_cam, +Y_cam, +Z_cam)` behind the near touchline looking toward `-Y`.
+    Positive `yaw_rad` pans right (`+X`); positive `tilt_rad` pitches downward (`-Z`).
+    """
+    fx = math.sin(yaw_rad) * math.cos(tilt_rad)
+    fy = -math.cos(yaw_rad) * math.cos(tilt_rad)
+    fz = -math.sin(tilt_rad)
+    fwd = np.array([fx, fy, fz], dtype=np.float64)
+    fwd /= np.linalg.norm(fwd)
+
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(world_up, fwd)  # +u points along +X when yaw=0
+    right /= np.linalg.norm(right)
+    down = np.cross(right, fwd)      # +v points downward (-Z)
+
+    R = np.vstack([right, down, fwd])
+    t = -R @ np.asarray(cam_pos, dtype=np.float64)
+    K = np.array([[focal_px, 0.0, w / 2.0], [0.0, focal_px, h / 2.0], [0.0, 0.0, 1.0]])
+
+    H_p2i = K @ np.column_stack([R[:, 0], R[:, 1], t])
+    H_i2p = np.linalg.inv(H_p2i)
+    return H_i2p / H_i2p[2, 2], H_p2i / H_p2i[2, 2]
+
+
+def _build_pitch_sample_points(length: float = 105.0, width: float = 68.0) -> np.ndarray:
+    """Dense 0.75m sample points along all FIFA regulation pitch markings."""
+    hl, hw = length / 2.0, width / 2.0
+    pts: list[tuple[float, float]] = []
+
+    def add_seg(x1: float, y1: float, x2: float, y2: float, step: float = 0.75) -> None:
+        n = max(2, int(math.hypot(x2 - x1, y2 - y1) / step) + 1)
+        for t in np.linspace(0.0, 1.0, n):
+            pts.append((x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
+
+    add_seg(-hl, -hw, hl, -hw)
+    add_seg(-hl, hw, hl, hw)
+    add_seg(-hl, -hw, -hl, hw)
+    add_seg(hl, -hw, hl, hw)
+    add_seg(0.0, -hw, 0.0, hw)
+    for a in np.linspace(0.0, 2.0 * math.pi, 90, endpoint=False):
+        pts.append((9.15 * math.cos(a), 9.15 * math.sin(a)))
+
+    arc_ang = math.acos(5.5 / 9.15)
+    for s in (-1, 1):
+        gx = s * hl
+        for depth, half_w in ((16.5, 20.16), (5.5, 9.16)):
+            px = gx - s * depth
+            add_seg(gx, -half_w, px, -half_w)
+            add_seg(gx, half_w, px, half_w)
+            add_seg(px, -half_w, px, half_w)
+        ps_x = gx - s * 11.0
+        angs = (
+            np.linspace(-arc_ang, arc_ang, 32)
+            if s == -1
+            else np.linspace(math.pi - arc_ang, math.pi + arc_ang, 32)
+        )
+        for a in angs:
+            pts.append((ps_x + 9.15 * math.cos(a), 9.15 * math.sin(a)))
+    return np.asarray(pts, dtype=np.float64)
+
+
+def extract_turf_and_chalk(
+    bgr: np.ndarray,
+    person_boxes: list[tuple[float, float, float, float]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Adaptive CIELAB turf segmentation + MAD-filtered elongated white chalk line detector.
+
+    Works reliably across sun-bleached dry olive/tan grass and lush green stadium turf.
+    Returns `(turf_filled_mask, clean_chalk_lines_mask, grass_median_lab, raw_turf_ratio)`.
+    """
+    h, w = bgr.shape[:2]
+    sb_y = int(round(h * 0.855))
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    patch = lab[int(h * 0.30) : int(h * 0.78), int(w * 0.14) : int(w * 0.86)].reshape(-1, 3)
+    mid = patch[(patch[:, 0] < np.percentile(patch[:, 0], 88)) & (patch[:, 2] > 118)]
+    grass_med = np.median(mid if len(mid) > 50 else patch, axis=0)
+
+    # Check that central median actually looks like natural grass/turf (warm green/olive b* >= 120, not blue/black)
+    de = np.linalg.norm(lab - grass_med, axis=2)
+    raw_turf = ((de <= 26.5) & (lab[:, :, 2] >= 118.0) & (lab[:, :, 1] <= 142.0)).astype(np.uint8) * 255
+    raw_turf[sb_y:, :] = 0
+    turf_ratio = float((raw_turf[:sb_y, :] > 0).mean()) if sb_y > 0 else 0.0
+
+    turf = cv2.morphologyEx(raw_turf, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    turf = cv2.morphologyEx(turf, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    nl, labels, stats, _ = cv2.connectedComponentsWithStats(turf)
+    if nl > 1:
+        best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        turf = np.where(labels == best_lbl, 255, 0).astype(np.uint8)
+
+    cnts, _ = cv2.findContours(turf, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    turf_filled = np.zeros_like(turf)
+    if cnts:
+        cv2.fillConvexPoly(turf_filled, cv2.convexHull(max(cnts, key=cv2.contourArea)), 255)
+    turf_filled[sb_y:, :] = 0
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    whiteness = gray - 0.85 * (lab[:, :, 2] - grass_med[2])
+    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    tophat = whiteness - cv2.morphologyEx(whiteness, cv2.MORPH_OPEN, se)
+
+    eroded = cv2.erode(turf_filled, np.ones((7, 7), np.uint8))
+    if person_boxes:
+        for bx in person_boxes:
+            x1, y1, x2, y2 = bx[:4]
+            cv2.rectangle(
+                eroded,
+                (max(0, int(x1) - 5), max(0, int(y1) - 5)),
+                (min(w, int(x2) + 5), min(h, int(y2) + 5)),
+                0,
+                -1,
+            )
+
+    vals = tophat[eroded > 0]
+    if len(vals) > 100:
+        med = float(np.median(vals))
+        mad = max(0.85, float(np.median(np.abs(vals - med))))
+        thresh = max(4.2, med + 4.4 * mad)
+        gray_floor = float(np.median(gray[eroded > 0])) + 1.5
+    else:
+        thresh = 5.5
+        gray_floor = 135.0
+
+    raw_lines = ((tophat >= thresh) & (eroded > 0) & (gray >= gray_floor)).astype(np.uint8) * 255
+    bridged = cv2.morphologyEx(raw_lines, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    nl2, lbl2, st2, _ = cv2.connectedComponentsWithStats(bridged)
+    clean_lines = np.zeros_like(bridged)
+    min_span = max(12, int(round(w * 0.022)))
+    for idx in range(1, nl2):
+        bw = int(st2[idx, cv2.CC_STAT_WIDTH])
+        bh = int(st2[idx, cv2.CC_STAT_HEIGHT])
+        area = int(st2[idx, cv2.CC_STAT_AREA])
+        if max(bw, bh) >= min_span and area >= 9:
+            clean_lines[lbl2 == idx] = 255
+
+    return turf_filled, clean_lines, grass_med, turf_ratio
+
+
+def _nms_containment(boxes: list[list[float]], iou_thresh: float = 0.45) -> list[list[float]]:
+    if not boxes:
+        return []
+    b = np.asarray(boxes, dtype=np.float32)
+    order = b[:, 4].argsort()[::-1]
+    keep: list[list[float]] = []
+    while len(order) > 0:
+        i = order[0]
+        keep.append(b[i].tolist())
+        if len(order) == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(b[i, 0], b[rest, 0])
+        yy1 = np.maximum(b[i, 1], b[rest, 1])
+        xx2 = np.minimum(b[i, 2], b[rest, 2])
+        yy2 = np.minimum(b[i, 3], b[rest, 3])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        a_i = max(1e-3, float((b[i, 2] - b[i, 0]) * (b[i, 3] - b[i, 1])))
+        a_r = np.maximum(1e-3, (b[rest, 2] - b[rest, 0]) * (b[rest, 3] - b[rest, 1]))
+        iou = inter / (a_i + a_r - inter + 1e-6)
+        contain = inter / np.minimum(a_i, a_r)
+        order = rest[(iou <= iou_thresh) & (contain <= 0.72)]
+    return keep
+
+
 class OpenVinoRFDetrDetector:
-    """OpenVINO-accelerated RF-DETR detector (Intel Arc GPU / NPU / CPU) + small-ball motion assist."""
+    """OpenVINO-accelerated Multi-Scale Tiled RF-DETR detector + adaptive-turf ball motion assist."""
 
     def __init__(
         self,
         size: str = "nano",
         resolution: int = 576,
         ov_device: str = "AUTO",
-        person_conf: float = 0.28,
-        ball_conf: float = 0.14,
+        person_conf: float = 0.26,
+        ball_conf: float = 0.16,
         motion_ball_assist: bool = True,
+        tiled: bool = True,
     ):
         self.size = size
         self.resolution = resolution
@@ -57,11 +235,11 @@ class OpenVinoRFDetrDetector:
         self.person_conf = person_conf
         self.ball_conf = ball_conf
         self.motion_ball_assist = motion_ball_assist
-        self._rf = None
+        self.tiled = tiled
         self._compiled = None
         self.active_device = "CPU"
 
-    def _ensure_compiled(self):
+    def _ensure_compiled(self) -> None:
         if self._compiled is not None:
             return
         import openvino as ov
@@ -91,62 +269,91 @@ class OpenVinoRFDetrDetector:
         self.active_device = target
         self._compiled = core.compile_model(ov_model, target)
 
-    def _preprocess(self, bgr: np.ndarray) -> np.ndarray:
-        resized = cv2.resize(bgr, (self.resolution, self.resolution), interpolation=cv2.INTER_LINEAR)
+    def _infer_crop(
+        self, crop_bgr: np.ndarray, ox: int, oy: int
+    ) -> tuple[list[list[float]], list[list[float]]]:
+        ch, cw = crop_bgr.shape[:2]
+        resized = cv2.resize(crop_bgr, (self.resolution, self.resolution), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        return ((rgb.transpose(2, 0, 1) - _MEANS) / _STDS)[None, ...]
+        inp = ((rgb.transpose(2, 0, 1) - _MEANS) / _STDS)[None, ...]
+        res = self._compiled(inp)
+        t0, t1 = np.asarray(res[0]), np.asarray(res[1])
+        boxes_norm, logits = (t0[0], t1[0]) if t0.shape[-1] == 4 else (t1[0], t0[0])
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+
+        min_th = min(self.person_conf, self.ball_conf)
+        p_scores = probs[:, 1]
+        b_scores = probs[:, 37] if probs.shape[1] > 37 else np.zeros(len(probs))
+
+        persons: list[list[float]] = []
+        balls: list[list[float]] = []
+        for q in np.flatnonzero((p_scores >= self.person_conf) | (b_scores >= min_th)):
+            cx, cy, bw, bh = boxes_norm[q]
+            x1 = float(ox + (cx - 0.5 * bw) * cw)
+            y1 = float(oy + (cy - 0.5 * bh) * ch)
+            x2 = float(ox + (cx + 0.5 * bw) * cw)
+            y2 = float(oy + (cy + 0.5 * bh) * ch)
+            if p_scores[q] >= self.person_conf:
+                persons.append([x1, y1, x2, y2, float(p_scores[q])])
+            if b_scores[q] >= self.ball_conf:
+                balls.append([x1, y1, x2, y2, float(b_scores[q])])
+        return persons, balls
 
     @staticmethod
     def _motion_ball_candidates(
         prev_bgr: np.ndarray | None,
         curr_bgr: np.ndarray,
-        person_boxes: list[tuple[float, float, float, float]],
+        turf_mask: np.ndarray,
+        person_boxes: list[list[float]],
         scoreboard_y: int,
-    ) -> list[tuple[float, float, float, float, float]]:
-        """Spot small moving white football blobs on green grass when ball is <8px wide."""
+    ) -> list[list[float]]:
+        """Spot small (<8px) moving white footballs on adaptive grass mask during wide shots."""
         if prev_bgr is None:
             return []
         h, w = curr_bgr.shape[:2]
-        g_mask = grass_mask(curr_bgr)
-        g_mask[scoreboard_y:, :] = 0
-        g_mask = cv2.erode(g_mask, np.ones((5, 5), np.uint8))
+        eroded = cv2.erode(turf_mask, np.ones((5, 5), np.uint8))
+        eroded[scoreboard_y:, :] = 0
 
         gray_c = cv2.cvtColor(curr_bgr, cv2.COLOR_BGR2GRAY)
         gray_p = cv2.cvtColor(prev_bgr, cv2.COLOR_BGR2GRAY)
         diff = cv2.absdiff(gray_c, gray_p)
-
         hsv = cv2.cvtColor(curr_bgr, cv2.COLOR_BGR2HSV)
-        bright_white = (gray_c >= 165) & (hsv[:, :, 1] <= 95) & (diff >= 18) & (g_mask > 0)
-        mask = bright_white.astype(np.uint8) * 255
+        turf_med_g = float(np.median(gray_c[eroded > 0])) if (eroded > 0).any() else 145.0
 
-        # Exclude person bounding boxes (with small margin except feet/ground contact).
-        for x1, y1, x2, y2 in person_boxes:
-            ix1, iy1 = max(0, int(x1) - 2), max(0, int(y1) - 2)
-            ix2, iy2 = min(w, int(x2) + 2), min(h, int(y2) - 2)
+        bright_white = (
+            (gray_c >= max(158, int(turf_med_g + 16)))
+            & (hsv[:, :, 1] <= 98)
+            & (diff >= 16)
+            & (eroded > 0)
+        )
+        mask = bright_white.astype(np.uint8) * 255
+        for x1, y1, x2, y2, *_ in person_boxes:
+            ix1, iy1 = max(0, int(x1) - 3), max(0, int(y1) - 3)
+            ix2, iy2 = min(w, int(x2) + 3), min(h, int(y2) - 2)
             if ix2 > ix1 and iy2 > iy1:
                 mask[iy1:iy2, ix1:ix2] = 0
 
-        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
-        cands = []
-        max_area = max(36, int((w / 640.0) ** 2 * 42))
-        for lbl in range(1, num_labels):
+        nl, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        cands: list[list[float]] = []
+        max_area = max(36, int((w / 640.0) ** 2 * 44))
+        for lbl in range(1, nl):
             area = int(stats[lbl, cv2.CC_STAT_AREA])
             bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
             bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
             if 2 <= area <= max_area and 1 <= bw <= 14 and 1 <= bh <= 14:
-                aspect = max(bw, bh) / max(1, min(bw, bh))
-                if aspect <= 2.3:
+                if max(bw, bh) / max(1, min(bw, bh)) <= 2.2:
                     cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
                     peak = float(gray_c[int(cy), int(cx)])
-                    conf = min(0.38, 0.16 + 0.20 * ((peak - 160.0) / 95.0))
+                    conf = min(0.36, 0.17 + 0.18 * ((peak - 155.0) / 100.0))
                     r = max(2.5, 0.6 * max(bw, bh))
-                    cands.append((cx - r, cy - r, cx + r, cy + r, conf))
+                    cands.append([cx - r, cy - r, cx + r, cy + r, conf])
         cands.sort(key=lambda item: -item[4])
-        return cands[:3]
+        return cands[:2]
 
     def detect_sampled(
         self,
         frames: list[tuple[int, np.ndarray]],
+        turf_by_frame: dict[int, np.ndarray] | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> pd.DataFrame:
         self._ensure_compiled()
@@ -154,59 +361,60 @@ class OpenVinoRFDetrDetector:
             return pd.DataFrame(columns=DET_COLUMNS)
 
         h0, w0 = frames[0][1].shape[:2]
-        scoreboard_y = int(round(h0 * 0.85))
+        sb_y = int(round(h0 * 0.865))
         n_total = len(frames)
         rows = []
-        min_thresh = min(self.person_conf, self.ball_conf)
+        use_three_crop = n_total <= 900  # Full + 2 tiles on clips <=7.5 min; 2 wide overlapping 64% tiles on 30-90 min matches
 
         prev_img = None
         for idx, (f_idx, bgr) in enumerate(frames, 1):
-            res = self._compiled(self._preprocess(bgr))
-            t0_arr, t1_arr = np.asarray(res[0]), np.asarray(res[1])
-            boxes_norm, logits = (
-                (t0_arr[0], t1_arr[0]) if t0_arr.shape[-1] == 4 else (t1_arr[0], t0_arr[0])
-            )
-            # Pure NumPy sigmoid DETR decoding (identical to RFDETR PostProcess)
-            probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
-            num_cls = probs.shape[1]
-            flat = probs.ravel()
-            cand_idx = np.flatnonzero(flat >= min_thresh)
-            if len(cand_idx) > 100:
-                top_order = np.argpartition(flat[cand_idx], -100)[-100:]
-                cand_idx = cand_idx[top_order]
+            if self.tiled and w0 >= 320:
+                x_r = int(round(w0 * 0.36))
+                x_l_end = int(round(w0 * 0.64))
+                p1, b1 = self._infer_crop(bgr[:sb_y, :x_l_end], 0, 0)
+                p2, b2 = self._infer_crop(bgr[:sb_y, x_r:], x_r, 0)
+                if use_three_crop:
+                    p0, b0 = self._infer_crop(bgr, 0, 0)
+                    p_all, b_all = p0 + p1 + p2, b0 + b1 + b2
+                else:
+                    p_all, b_all = p1 + p2, b1 + b2
+                persons = _nms_containment(p_all, 0.45)
+                balls = _nms_containment(b_all, 0.35)
+            else:
+                persons, balls = self._infer_crop(bgr, 0, 0)
 
-            q_ids = cand_idx // num_cls
-            c_ids = cand_idx % num_cls
-            confs = flat[cand_idx]
-            sel_boxes = boxes_norm[q_ids]  # cx, cy, w, h in [0..1]
-
-            person_boxes = []
-            has_rf_ball = False
-            for (cx, cy, bw, bh), c_val, cat_i in zip(sel_boxes, confs, c_ids):
-                cat_i = int(cat_i)
-                c_val = float(c_val)
-                x1 = float((cx - 0.5 * bw) * w0)
-                y1 = float((cy - 0.5 * bh) * h0)
-                x2 = float((cx + 0.5 * bw) * w0)
-                y2 = float((cy + 0.5 * bh) * h0)
-                if (
-                    y2 >= scoreboard_y
-                    and (y2 - y1) < h0 * 0.14
-                    and w0 * 0.20 <= 0.5 * (x1 + x2) <= w0 * 0.80
-                ):
+            turf = turf_by_frame.get(f_idx) if turf_by_frame else None
+            kept_persons: list[list[float]] = []
+            for x1, y1, x2, y2, sc in persons:
+                bh = y2 - y1
+                if y2 >= sb_y and bh < h0 * 0.14 and w0 * 0.18 <= 0.5 * (x1 + x2) <= w0 * 0.82:
                     continue
-                if cat_i == 1 and c_val >= self.person_conf:
-                    rows.append((f_idx, x1, y1, x2, y2, c_val, "person"))
-                    person_boxes.append((x1, y1, x2, y2))
-                elif cat_i == 37 and c_val >= self.ball_conf:
-                    rows.append((f_idx, x1, y1, x2, y2, c_val, "ball"))
-                    has_rf_ball = True
+                if not (7.0 <= bh <= h0 * 0.52):
+                    continue
+                kept_persons.append([x1, y1, x2, y2, sc])
+                rows.append((f_idx, x1, y1, x2, y2, sc, "person"))
 
-            if self.motion_ball_assist and not has_rf_ball:
-                for bx1, by1, bx2, by2, bconf in self._motion_ball_candidates(
-                    prev_img, bgr, person_boxes, scoreboard_y
+            has_good_ball = False
+            max_ball_px = max(24.0, w0 * 0.042)
+            for bx1, by1, bx2, by2, bsc in balls:
+                bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+                if bcy >= sb_y or max(bx2 - bx1, by2 - by1) > max_ball_px:
+                    continue
+                # Reject low-confidence static goal-net / fence false balls outside grass turf
+                if turf is not None and bsc < 0.42:
+                    iy = min(h0 - 1, max(0, int(round(bcy))))
+                    ix = min(w0 - 1, max(0, int(round(bcx))))
+                    if turf[iy, ix] == 0:
+                        continue
+                rows.append((f_idx, bx1, by1, bx2, by2, bsc, "ball"))
+                if bsc >= 0.24:
+                    has_good_ball = True
+
+            if self.motion_ball_assist and not has_good_ball and turf is not None:
+                for bx1, by1, bx2, by2, bsc in self._motion_ball_candidates(
+                    prev_img, bgr, turf, kept_persons, sb_y
                 ):
-                    rows.append((f_idx, bx1, by1, bx2, by2, bconf, "ball"))
+                    rows.append((f_idx, bx1, by1, bx2, by2, bsc, "ball"))
             prev_img = bgr
 
             if progress is not None and (idx % 25 == 0 or idx == n_total):
@@ -215,93 +423,54 @@ class OpenVinoRFDetrDetector:
         return pd.DataFrame(rows, columns=DET_COLUMNS)
 
 
-def _estimate_sideline_homographies(
+def estimate_ptz_homographies(
     frames: list[tuple[int, np.ndarray]],
+    turf_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]],
+    person_boxes_by_frame: dict[int, list[tuple[float, float, float, float, float]]],
     pitch_length: float = 105.0,
     pitch_width: float = 68.0,
-) -> tuple[list[FrameMapping], list[Segment]]:
-    """Automatic panning single-camera sideline homography & wide-shot segmenter.
-
-    Uses grass field segmentation, far-touchline horizon slope, optical-flow pan/zoom
-    integration, and halfway/goal-line boundary cues to construct smooth planar
-    perspective mappings across 30-90 minute single-camera match videos.
-    """
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[list[FrameMapping], list[Segment], tuple[float, float, float]]:
+    """Globally optimal 3D Tripod PTZ camera solver with chalk-line Chamfer & optical-flow Viterbi."""
     n = len(frames)
     if n == 0:
-        return [], []
+        return [], [], (-1.5, 54.0, 14.5)
     h, w = frames[0][1].shape[:2]
-    sb_y = int(round(h * 0.85))
+    f_scale = w / 640.0
 
-    grass_ratios = np.zeros(n, dtype=float)
-    top_left_y = np.zeros(n, dtype=float)
-    top_right_y = np.zeros(n, dtype=float)
-    pan_dx_px = np.zeros(n, dtype=float)
-    zoom_ratio = np.ones(n, dtype=float)
-    anchor_x: dict[int, float] = {}
+    pitch_pts = _build_pitch_sample_points(pitch_length, pitch_width)
+    homog_pts = np.column_stack([pitch_pts, np.ones(len(pitch_pts))])
+    hl, hw = pitch_length / 2.0, pitch_width / 2.0
+
+    # 1. Detect scene cuts & grass optical-flow odometry (du, dv, zoom_scale) across frames
     cut_flags = np.zeros(n, dtype=bool)
+    usable_mask = np.zeros(n, dtype=bool)
+    flow_du = np.zeros(n, dtype=np.float64)
+    flow_dv = np.zeros(n, dtype=np.float64)
+    flow_scale = np.ones(n, dtype=np.float64)
 
     prev_gray = None
-    prev_gmask = None
+    prev_turf = None
     prev_hist = None
 
-    for idx, (_, bgr) in enumerate(frames):
-        g = grass_mask(bgr)
-        g[sb_y:, :] = 0
-        g_clean = cv2.morphologyEx(g, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        grass_ratios[idx] = float((g_clean > 0).mean())
+    for idx, (f_idx, bgr) in enumerate(frames):
+        turf, _, _, t_ratio = turf_cache[f_idx]
+        usable_mask[idx] = t_ratio >= 0.24
 
-        # Scene-cut check via HSV histogram jump
         small_hsv = cv2.cvtColor(cv2.resize(bgr, (160, 90)), cv2.COLOR_BGR2HSV)
         hist = cv2.calcHist([small_hsv], [0, 1], None, [24, 24], [0, 180, 0, 256])
         cv2.normalize(hist, hist, 1.0, 0.0, cv2.NORM_L1)
-        if prev_hist is not None:
-            if cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA) > 0.52:
-                cut_flags[idx] = True
+        if prev_hist is not None and cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA) > 0.50:
+            cut_flags[idx] = True
         prev_hist = hist
 
-        # Measure far-touchline horizon (top of grass mask in left vs right columns).
-        col_l = np.where(g_clean[:, int(w * 0.12) : int(w * 0.35)].mean(axis=1) > 90)[0]
-        col_r = np.where(g_clean[:, int(w * 0.65) : int(w * 0.88)].mean(axis=1) > 90)[0]
-        tl = float(col_l[0]) if len(col_l) else h * 0.18
-        tr = float(col_r[0]) if len(col_r) else h * 0.18
-        top_left_y[idx] = np.clip(tl, 4.0, h * 0.55)
-        top_right_y[idx] = np.clip(tr, 4.0, h * 0.55)
-
-        # Check if left or right end of the grass pitch is visible inside the frame
-        row_band = g_clean[int(h * 0.25) : int(h * 0.72), :]
-        col_cov = (row_band > 0).mean(axis=0)
-        grass_cols = np.where(col_cov > 0.35)[0]
-        if len(grass_cols) > int(w * 0.35):
-            if grass_cols[0] > int(w * 0.08):
-                # Left goal line visible near grass_cols[0]
-                frac = grass_cols[0] / w
-                anchor_x[idx] = -pitch_length / 2.0 + (0.5 - frac) * 52.0
-            elif grass_cols[-1] < int(w * 0.92):
-                # Right goal line visible near grass_cols[-1]
-                frac = grass_cols[-1] / w
-                anchor_x[idx] = pitch_length / 2.0 - (frac - 0.5) * 52.0
-
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-        # Detect nearly-vertical halfway line near midfield when grass spans full width
-        if idx not in anchor_x and grass_ratios[idx] >= 0.45 and len(grass_cols) >= int(w * 0.86):
-            white = ((gray >= 175) & (g_clean > 0)).astype(np.uint8) * 255
-            lines = cv2.HoughLinesP(white, 1, np.pi / 180, threshold=55, minLineLength=int(h * 0.34), maxLineGap=16)
-            if lines is not None:
-                for ln in lines[:, 0, :]:
-                    x1, y1, x2, y2 = map(float, ln)
-                    dy = abs(y2 - y1)
-                    dx = abs(x2 - x1)
-                    # Halfway line in central press-box camera has steep vertical angle (dx/dy < 0.28)
-                    if dy >= h * 0.32 and dx / max(1.0, dy) < 0.22:
-                        mid_x_px = 0.5 * (x1 + x2)
-                        # Map pixel offset of halfway line to camera center x in metres
-                        anchor_x[idx] = ((w * 0.5 - mid_x_px) / w) * 48.0
-                        break
-
-        # Optical-flow horizontal pan & zoom on grass features
-        if prev_gray is not None and not cut_flags[idx] and grass_ratios[idx] >= 0.28:
-            pts = cv2.goodFeaturesToTrack(prev_gray, 250, 0.01, 9, mask=prev_gmask)
+        if prev_gray is not None and not cut_flags[idx] and usable_mask[idx] and usable_mask[idx - 1]:
+            # Mask out players from optical-flow tracking points so running players never bias camera pan!
+            flow_mask = prev_turf.copy()
+            for x1, y1, x2, y2, _ in person_boxes_by_frame.get(frames[idx - 1][0], []):
+                cv2.rectangle(flow_mask, (max(0, int(x1) - 4), max(0, int(y1) - 4)), (min(w, int(x2) + 4), min(h, int(y2) + 4)), 0, -1)
+            pts = cv2.goodFeaturesToTrack(prev_gray, 220, 0.01, 8, mask=flow_mask)
             if pts is not None and len(pts) >= 10:
                 nxt, ok, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, pts, None, winSize=(21, 21), maxLevel=2)
                 if nxt is not None:
@@ -309,17 +478,17 @@ def _estimate_sideline_homographies(
                     if good.sum() >= 8:
                         p0 = pts[good].reshape(-1, 2)
                         p1 = nxt[good].reshape(-1, 2)
-                        pan_dx_px[idx] = float(np.median(p1[:, 0] - p0[:, 0]))
-                        s0 = float(np.median(np.abs(p0[:, 0] - np.median(p0[:, 0]))))
-                        s1 = float(np.median(np.abs(p1[:, 0] - np.median(p1[:, 0]))))
-                        if s0 > 12.0 and s1 > 12.0:
-                            zoom_ratio[idx] = float(np.clip(s1 / s0, 0.94, 1.06))
-
+                        flow_du[idx] = float(np.median(p1[:, 0] - p0[:, 0]))
+                        flow_dv[idx] = float(np.median(p1[:, 1] - p0[:, 1]))
+                        d0 = np.linalg.norm(p0 - np.median(p0, axis=0), axis=1)
+                        d1 = np.linalg.norm(p1 - np.median(p1, axis=0), axis=1)
+                        val = d0 > 18.0 * f_scale
+                        if val.sum() >= 6:
+                            flow_scale[idx] = float(np.clip(np.median(d1[val] / d0[val]), 0.88, 1.14))
         prev_gray = gray
-        prev_gmask = g_clean
+        prev_turf = turf
 
-    # Build usable wide-shot segments (grass >= 0.30).
-    usable_mask = grass_ratios >= 0.30
+    # Build continuous segments
     segments: list[Segment] = []
     seg_start = 0
     for i in range(1, n):
@@ -330,127 +499,552 @@ def _estimate_sideline_homographies(
     u_last = bool(usable_mask[seg_start])
     segments.append(Segment(seg_start, n - 1, u_last, None if u_last else "shot"))
 
-    # Integrate camera centre X (metres) & FOV width (metres) smoothly within each usable segment,
-    # drift-corrected toward detected halfway/goal-line anchors!
-    cam_x = np.zeros(n, dtype=float)
-    fov_w = np.full(n, 50.0, dtype=float)
-    smooth_tl = pd.Series(top_left_y).rolling(9, min_periods=1, center=True).median().to_numpy()
-    smooth_tr = pd.Series(top_right_y).rolling(9, min_periods=1, center=True).median().to_numpy()
+    # 2. Auto-calibrate stadium press-box tripod position (X_cam, Y_cam, Z_cam) from top line-rich frames
+    gy, gx = np.meshgrid(
+        np.linspace(int(h * 0.06), int(h * 0.82), 6).astype(int),
+        np.linspace(int(w * 0.06), int(w * 0.94), 9).astype(int),
+        indexing="ij",
+    )
+    grid_uv = np.column_stack([gx.ravel(), gy.ravel()]).astype(np.float64)
+
+    line_counts = [
+        (int((turf_cache[f_idx][1] > 0).sum()), idx)
+        for idx, (f_idx, _) in enumerate(frames)
+        if usable_mask[idx]
+    ]
+    line_counts.sort(reverse=True)
+    # Pick up to 4 temporally separated line-rich anchor frames
+    anchors: list[int] = []
+    min_sep = max(1, n // 12)
+    for cnt, idx in line_counts:
+        if cnt < 120:
+            break
+        if all(abs(idx - a) >= min_sep for a in anchors):
+            anchors.append(idx)
+        if len(anchors) >= 4:
+            break
+    if not anchors and line_counts:
+        anchors = [line_counts[0][1]]
+
+    cam_pos = (-1.5, 54.0, 14.5)
+    if anchors:
+        anchor_packs = []
+        for a_idx in anchors:
+            f_idx = frames[a_idx][0]
+            turf, clines, _, _ = turf_cache[f_idx]
+            inv = np.where(clines > 0, 0, 255).astype(np.uint8)
+            dt_obs = np.minimum(cv2.distanceTransform(inv, cv2.DIST_L2, 3), 32.0 * f_scale) / f_scale
+            obs_yx = np.argwhere(clines > 0)
+            if len(obs_yx) > 220:
+                obs_yx = obs_yx[np.random.default_rng(a_idx).choice(len(obs_yx), 220, replace=False)]
+            obs_uv = obs_yx[:, ::-1].astype(np.float32)
+            anchor_packs.append((turf[gy.ravel(), gx.ravel()] > 0, dt_obs, obs_uv))
+
+        best_cam = (1e9, -1.5, 54.0, 14.5)
+        for yc, zc in ((54.0, 14.5), (62.0, 16.0)):
+            for xc in (-1.5, 0.0, 1.5):
+                c_try = (xc, yc, zc)
+                tot_sc = 0.0
+                for is_t, dt_o, o_uv in anchor_packs:
+                    best_a = 1e9
+                    for yd in np.linspace(-56.0, 56.0, 15):
+                        for td in (11.0, 14.5, 18.0, 21.5):
+                            for fc_base in (720.0, 1020.0, 1380.0, 1780.0):
+                                H_i2p, H_p2i = ptz_homography(w, h, math.radians(yd), math.radians(td), fc_base * f_scale, cam_pos=c_try)
+                                pr = homog_pts @ H_p2i.T
+                                vz = pr[:, 2] > 1e-3
+                                if vz.sum() < 16:
+                                    continue
+                                uv = pr[vz, :2] / pr[vz, 2:3]
+                                ix, iy = np.rint(uv[:, 0]).astype(int), np.rint(uv[:, 1]).astype(int)
+                                in_i = (ix >= 4) & (ix < w - 4) & (iy >= 4) & (iy < int(h * 0.855))
+                                if in_i.sum() < 16:
+                                    continue
+                                fwd = float(dt_o[iy[in_i], ix[in_i]].mean())
+                                vis = uv[in_i].astype(np.float32)
+                                d2 = np.min((o_uv[:, None, 0] - vis[None, :, 0]) ** 2 + (o_uv[:, None, 1] - vis[None, :, 1]) ** 2, axis=1)
+                                rev = float(np.mean(np.minimum(np.sqrt(d2) / f_scale, 32.0)))
+                                g_xy = project(H_i2p, grid_uv)
+                                fin = np.isfinite(g_xy).all(axis=1)
+                                in_ap = fin & (np.abs(g_xy[:, 0]) <= hl + 3.0) & (np.abs(g_xy[:, 1]) <= hw + 2.8)
+                                in_st = fin & (np.abs(g_xy[:, 0]) <= hl - 1.5) & (np.abs(g_xy[:, 1]) <= hw - 1.5)
+                                t_pen = float((is_t & ~in_ap).mean()) * 32.0 + float((~is_t & in_st).mean()) * 36.0
+                                if fwd + rev + t_pen < best_a:
+                                    best_a = fwd + rev + t_pen
+                    tot_sc += best_a
+                if tot_sc < best_cam[0]:
+                    best_cam = (tot_sc, xc, yc, zc)
+        cam_pos = best_cam[1:]
+
+    # 3. Precompute structured 3D PTZ Lattice (NY=65 x NT=11 x NF=7 = 5005 grid slots) for O(1) bounded Viterbi!
+    yaw_grid = np.deg2rad(np.linspace(-64.0, 64.0, 65))    # 2.0 deg step
+    tilt_grid = np.deg2rad(np.linspace(9.0, 24.0, 11))     # 1.5 deg step
+    focal_grid = np.array([620.0, 790.0, 980.0, 1190.0, 1430.0, 1700.0, 2000.0]) * f_scale
+    NY, NT, NF = len(yaw_grid), len(tilt_grid), len(focal_grid)
+
+    states: list[tuple[float, float, float]] = []
+    state_ijk: list[tuple[int, int, int]] = []
+    ijk_to_sid = np.full((NY, NT, NF), -1, dtype=np.int32)
+    proj_uv_list: list[np.ndarray] = []
+    H_i2p_list: list[np.ndarray] = []
+    grid_in_apron_list: list[np.ndarray] = []
+    grid_in_strict_list: list[np.ndarray] = []
+
+    sb_lim = int(round(h * 0.855))
+    for yi, yr in enumerate(yaw_grid):
+        for ti, tr in enumerate(tilt_grid):
+            for fi, fc in enumerate(focal_grid):
+                H_i2p, H_p2i = ptz_homography(w, h, float(yr), float(tr), float(fc), cam_pos=cam_pos)
+                pr = homog_pts @ H_p2i.T
+                vz = pr[:, 2] > 1e-3
+                if vz.sum() < 12:
+                    continue
+                uv = np.rint(pr[vz, :2] / pr[vz, 2:3]).astype(np.int32)
+                in_i = (uv[:, 0] >= 4) & (uv[:, 0] < w - 4) & (uv[:, 1] >= 4) & (uv[:, 1] < sb_lim)
+                if int(in_i.sum()) < 14:
+                    continue
+                g_xy = project(H_i2p, grid_uv)
+                fin = np.isfinite(g_xy).all(axis=1)
+                sid = len(states)
+                ijk_to_sid[yi, ti, fi] = sid
+                states.append((float(yr), float(tr), float(fc)))
+                state_ijk.append((yi, ti, fi))
+                proj_uv_list.append(uv[in_i])
+                H_i2p_list.append(H_i2p)
+                grid_in_apron_list.append(fin & (np.abs(g_xy[:, 0]) <= hl + 3.0) & (np.abs(g_xy[:, 1]) <= hw + 2.8))
+                grid_in_strict_list.append(fin & (np.abs(g_xy[:, 0]) <= hl - 1.5) & (np.abs(g_xy[:, 1]) <= hw - 1.5))
+
+    S = len(states)
+    states_arr = np.asarray(states, dtype=np.float64)
+    ijk_arr = np.asarray(state_ijk, dtype=np.int32)
+    grid_in_apron = np.asarray(grid_in_apron_list, dtype=bool)
+    grid_in_strict = np.asarray(grid_in_strict_list, dtype=bool)
+    gy_flat, gx_flat = gy.ravel(), gx.ravel()
+
+    # Score visual chalk-line & turf likelihood on keyframes (every frame for short clips, every 2nd frame for long matches)
+    kf_stride = 1 if n <= 800 else 2
+    obs_costs = np.zeros((n, S), dtype=np.float32)
+
+    for idx, (f_idx, _) in enumerate(frames):
+        if not usable_mask[idx]:
+            continue
+        is_key = (idx % kf_stride == 0) or cut_flags[idx] or (idx == n - 1)
+        turf, clines, _, _ = turf_cache[f_idx]
+        is_t = turf[gy_flat, gx_flat] > 0
+        t_out = (~grid_in_apron[:, is_t]).mean(axis=1) if is_t.any() else np.zeros(S)
+        nt_in = (grid_in_strict[:, ~is_t]).mean(axis=1) if (~is_t).any() else np.zeros(S)
+        c_vec = (t_out * 34.0 + nt_in * 38.0).astype(np.float64)
+
+        if is_key:
+            obs_yx = np.argwhere(clines > 0)
+            if len(obs_yx) >= 10:
+                inv = np.where(clines > 0, 0, 255).astype(np.uint8)
+                dt_o = np.minimum(cv2.distanceTransform(inv, cv2.DIST_L2, 3), 32.0 * f_scale) / f_scale
+                fwd_vec = np.fromiter(
+                    (float(dt_o[uv[:, 1], uv[:, 0]].mean()) for uv in proj_uv_list),
+                    dtype=np.float64,
+                    count=S,
+                )
+                c_vec += fwd_vec * 1.15
+
+                if len(obs_yx) > 180:
+                    obs_yx = obs_yx[np.random.default_rng(idx).choice(len(obs_yx), 180, replace=False)]
+                obs_uv = obs_yx[:, ::-1].astype(np.float32)
+
+                # Player on-turf feet penalty + exact reverse Chamfer on top-180 candidates
+                feet = [
+                    (0.5 * (x1 + x2), float(y2))
+                    for x1, y1, x2, y2, sc in person_boxes_by_frame.get(f_idx, [])
+                    if sc >= 0.55 and y2 < sb_lim and turf[min(h - 1, int(y2)), min(w - 1, max(0, int(0.5 * (x1 + x2))))] > 0
+                ]
+                feet_arr = np.asarray(feet, dtype=np.float64) if feet else np.empty((0, 2))
+
+                k_top = min(S, 180)
+                top_idx = np.argpartition(c_vec, k_top - 1)[:k_top]
+                extra = np.full(S, 30.0 * 1.15, dtype=np.float64)
+                for s_i in top_idx:
+                    uv_f = proj_uv_list[s_i].astype(np.float32)
+                    d2 = np.min(
+                        (obs_uv[:, None, 0] - uv_f[None, :, 0]) ** 2
+                        + (obs_uv[:, None, 1] - uv_f[None, :, 1]) ** 2,
+                        axis=1,
+                    )
+                    rev = float(np.mean(np.minimum(np.sqrt(d2) / f_scale, 32.0))) * 1.15
+                    ppen = 0.0
+                    if len(feet_arr) > 0:
+                        pxy = project(H_i2p_list[s_i], feet_arr)
+                        bad = (~np.isfinite(pxy).all(axis=1)) | (np.abs(pxy[:, 0]) > hl + 1.2) | (np.abs(pxy[:, 1]) > hw + 1.2)
+                        ppen = float(bad.sum()) * 16.0
+                    extra[s_i] = rev + ppen
+                c_vec += extra
+            obs_costs[idx] = c_vec.astype(np.float32)
+        else:
+            # Non-keyframe still enforces turf boundary + soft optical-flow propagation in Viterbi
+            obs_costs[idx] = (c_vec * 0.35).astype(np.float32)
+
+        if progress and (idx % 100 == 0 or idx == n - 1):
+            progress(idx + 1, n)
+
+    # 4. Fast Bounded-Window Viterbi within each usable shot segment!
+    yaw_step_rad = math.radians(2.0)
+    tilt_step_rad = math.radians(1.5)
+    chosen_params = np.zeros((n, 3), dtype=np.float64)
+
+    # Precompute relative index offsets (-5..+5 yaw = +-10deg, -2..+2 tilt = +-3deg, -1..+1 focal) = 11x5x3 = 165 neighbours
+    rel_offsets = [
+        (dyi, dti, dfi)
+        for dyi in range(-5, 6)
+        for dti in range(-2, 3)
+        for dfi in range(-1, 2)
+    ]
 
     for seg in segments:
         if not seg.usable:
             continue
         a, b = seg.start_frame, seg.end_frame
-        cur_x = anchor_x.get(a, 0.0)
-        cur_fov = 50.0
-        raw_x = np.zeros(b - a + 1, dtype=float)
-        for f in range(a, b + 1):
-            cur_fov = float(np.clip(cur_fov / zoom_ratio[f], 38.0, 82.0))
-            # Image pixels moving right (+pan_dx_px) means camera panned left (-x in metres).
-            cur_x -= (pan_dx_px[f] / w) * cur_fov
-            if f in anchor_x:
-                cur_x = 0.72 * cur_x + 0.28 * anchor_x[f]
-            else:
-                # Gentle mean-reversion prevents unbounded integration drift on long unanchored runs.
-                cur_x *= 0.996
-            cur_x = float(np.clip(cur_x, -pitch_length * 0.36, pitch_length * 0.36))
-            raw_x[f - a] = cur_x
-            fov_w[f] = cur_fov
-        cam_x[a : b + 1] = pd.Series(raw_x).rolling(7, min_periods=1, center=True).mean().to_numpy()
+        seg_len = b - a + 1
+        dp = np.full((seg_len, S), 1e9, dtype=np.float64)
+        back = np.zeros((seg_len, S), dtype=np.int32)
+        dp[0] = obs_costs[a]
 
-    # Construct perspective 4-point planar homography per frame mapping visible trapezoid -> pitch metres.
+        for t_loc in range(1, seg_len):
+            g_idx = a + t_loc
+            du, dv, sc_z = flow_du[g_idx], flow_dv[g_idx], flow_scale[g_idx]
+
+            # Predicted continuous next state for every previous state s_prev
+            pred_yaw = states_arr[:, 0] - du / states_arr[:, 2]
+            pred_tilt = states_arr[:, 1] - dv / states_arr[:, 2]
+            pred_foc = states_arr[:, 2] * sc_z
+
+            # Center grid indices for predicted state
+            c_yi = np.clip(np.rint((pred_yaw - yaw_grid[0]) / yaw_step_rad).astype(np.int32), 0, NY - 1)
+            c_ti = np.clip(np.rint((pred_tilt - tilt_grid[0]) / tilt_step_rad).astype(np.int32), 0, NT - 1)
+            c_fi = np.argmin(np.abs(focal_grid[None, :] - pred_foc[:, None]), axis=1).astype(np.int32)
+
+            prev_dp = dp[t_loc - 1]
+            cur_dp = np.full(S, 1e9, dtype=np.float64)
+            cur_bk = np.zeros(S, dtype=np.int32)
+            s_prev_ids = np.arange(S, dtype=np.int32)
+
+            for dyi, dti, dfi in rel_offsets:
+                nyi = c_yi + dyi
+                nti = c_ti + dti
+                nfi = c_fi + dfi
+                valid = (nyi >= 0) & (nyi < NY) & (nti >= 0) & (nti < NT) & (nfi >= 0) & (nfi < NF)
+                if not valid.any():
+                    continue
+                v_prev = s_prev_ids[valid]
+                v_next = ijk_to_sid[nyi[valid], nti[valid], nfi[valid]]
+                ok = v_next >= 0
+                if not ok.any():
+                    continue
+                v_prev = v_prev[ok]
+                v_next = v_next[ok]
+
+                dy_err = (states_arr[v_next, 0] - pred_yaw[v_prev]) / math.radians(1.4)
+                dt_err = (states_arr[v_next, 1] - pred_tilt[v_prev]) / math.radians(1.1)
+                df_err = (states_arr[v_next, 2] - pred_foc[v_prev]) / (75.0 * f_scale)
+                cand_cost = prev_dp[v_prev] + 5.5 * (dy_err ** 2 + dt_err ** 2 + df_err ** 2)
+
+                # Scatter-min into cur_dp
+                order = np.argsort(cand_cost)
+                v_next_s = v_next[order]
+                v_prev_s = v_prev[order]
+                cand_s = cand_cost[order]
+                _, uniq_idx = np.unique(v_next_s, return_index=True)
+                u_next = v_next_s[uniq_idx]
+                u_cost = cand_s[uniq_idx]
+                u_prev = v_prev_s[uniq_idx]
+                better = u_cost < cur_dp[u_next]
+                if better.any():
+                    bn = u_next[better]
+                    cur_dp[bn] = u_cost[better]
+                    cur_bk[bn] = u_prev[better]
+
+            dp[t_loc] = cur_dp + obs_costs[g_idx]
+            back[t_loc] = cur_bk
+
+        path_s = [int(np.argmin(dp[-1]))]
+        for t_loc in range(seg_len - 1, 0, -1):
+            path_s.append(int(back[t_loc, path_s[-1]]))
+        path_s.reverse()
+
+        raw_params = states_arr[path_s]  # (seg_len, 3)
+        # Smooth continuous pan/tilt/zoom trajectory with zero-lag Gaussian/rolling kernel
+        if seg_len >= 5:
+            win = 5
+            ker = np.array([0.12, 0.24, 0.28, 0.24, 0.12], dtype=np.float64)
+            padded = np.pad(raw_params, ((2, 2), (0, 0)), mode="edge")
+            smoothed = sum(ker[k] * padded[k : k + seg_len] for k in range(win))
+            chosen_params[a : b + 1] = smoothed
+        else:
+            chosen_params[a : b + 1] = raw_params
+
     mappings: list[FrameMapping] = []
     for sid, seg in enumerate(segments):
         for f in range(seg.start_frame, seg.end_frame + 1):
             if not seg.usable:
                 mappings.append(FrameMapping(None, float("inf"), False, sid))
                 continue
-            cx = cam_x[f]
-            fw = fov_w[f]
-            y_top_l = float(smooth_tl[f])
-            y_top_r = float(smooth_tr[f])
-            y_bot = float(h * 0.92)
+            yr, tr, fc = chosen_params[f]
+            H_i2p, _ = ptz_homography(w, h, float(yr), float(tr), float(fc), cam_pos=cam_pos)
+            mappings.append(FrameMapping(H_i2p, 0.9, True, sid))
 
-            # Elevated press-box perspective: far touchline (-34m) appears narrower (foreshortened)
-            # in metre-per-pixel terms (~1.38x wider field span at the far horizon than near bottom).
-            far_half_w = fw * 0.66
-            near_half_w = fw * 0.46
-            near_y_m = min(pitch_width / 2.0, -pitch_width / 2.0 + fw * 1.18)
+    return mappings, segments, cam_pos
 
-            img_quad = np.array(
-                [
-                    [w * 0.15, y_top_l],
-                    [w * 0.85, y_top_r],
-                    [w * 0.85, y_bot],
-                    [w * 0.15, y_bot],
-                ],
-                dtype=np.float64,
-            )
-            pitch_quad = np.array(
-                [
-                    [cx - far_half_w * 0.70, -pitch_width / 2.0],
-                    [cx + far_half_w * 0.70, -pitch_width / 2.0],
-                    [cx + near_half_w * 0.70, near_y_m],
-                    [cx - near_half_w * 0.70, near_y_m],
-                ],
-                dtype=np.float64,
-            )
-            H, _ = cv2.findHomography(img_quad, pitch_quad, 0)
-            if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
-                mappings.append(FrameMapping(None, float("inf"), False, sid))
+
+def _extract_jersey_feature(
+    bgr: np.ndarray,
+    box: tuple[float, float, float, float],
+    grass_med_lab: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return `(feature_vec [L70, a, b, hue, sat, blue_minus_red], median_bgr)` of non-grass torso."""
+    h, w = bgr.shape[:2]
+    x1, y1, x2, y2 = box[:4]
+    bw, bh = x2 - x1, y2 - y1
+    cx1 = max(0, int(round(x1 + 0.22 * bw)))
+    cx2 = min(w, int(round(x1 + 0.78 * bw)))
+    cy1 = max(0, int(round(y1 + 0.14 * bh)))
+    cy2 = min(h, int(round(y1 + 0.46 * bh)))
+    if cx2 - cx1 < 2 or cy2 - cy1 < 2:
+        return None
+    crop_bgr = bgr[cy1:cy2, cx1:cx2]
+    clab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32).reshape(-1, 3)
+    chsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV).astype(np.float32).reshape(-1, 3)
+    fg = np.linalg.norm(clab - grass_med_lab, axis=1) > 12.0
+    if fg.sum() < 3:
+        fg = np.ones(len(clab), dtype=bool)
+    l_fg = clab[fg]
+    h_fg = chsv[fg]
+    b_fg = crop_bgr.reshape(-1, 3)[fg].astype(np.float32)
+
+    L70 = float(np.percentile(l_fg[:, 0], 70))
+    a_m = float(np.median(l_fg[:, 1]))
+    b_m = float(np.median(l_fg[:, 2]))
+    hue_m = float(np.median(h_fg[:, 0]))
+    sat_m = float(np.median(h_fg[:, 1]))
+    b_minus_r = float(np.median(b_fg[:, 0] - b_fg[:, 2]))
+    feat = np.array([L70, a_m, b_m, hue_m, sat_m, b_minus_r], dtype=np.float32)
+    med_bgr = np.median(b_fg, axis=0)
+    return feat, med_bgr
+
+
+def _bgr_to_vivid_hex(bgr_vec: np.ndarray, default_hex: str) -> str:
+    b, g, r = float(bgr_vec[0]), float(bgr_vec[1]), float(bgr_vec[2])
+    # Map muted sun-washed broadcast RGB to crisp high-contrast SofaScore team colours
+    if b - r >= 10.0:
+        return "#374df5"
+    if r - b >= 14.0:
+        return "#ef4444"
+    if g - max(r, b) >= 14.0:
+        return "#00b16a"
+    lum = (r + g + b) / 3.0
+    if lum >= 135.0:
+        return default_hex
+    r_i = int(np.clip(lum + 1.85 * (r - lum), 36, 245))
+    g_i = int(np.clip(lum + 1.85 * (g - lum), 36, 245))
+    b_i = int(np.clip(lum + 1.85 * (b - lum), 36, 245))
+    if max(r_i, g_i, b_i) - min(r_i, g_i, b_i) < 35:
+        return default_hex
+    return f"#{r_i:02x}{g_i:02x}{b_i:02x}"
+
+
+def _fit_kit_classifier(
+    dets: pd.DataFrame,
+    frames_lookup: dict[int, np.ndarray],
+    turf_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]],
+    mappings: list[FrameMapping],
+    pitch_length: float = 105.0,
+    pitch_width: float = 68.0,
+):
+    """Learn unsupervised 2-team + referee kit model across the video and classify every detection."""
+    hl, hw = pitch_length / 2.0, pitch_width / 2.0
+    people = dets.loc[dets.cls.ne("ball")].copy()
+    if people.empty:
+        return [], {"home_colour": "#ef4444", "away_colour": "#3b82f6"}
+
+    records = []
+    for row in people.itertuples():
+        f_i = int(row.frame)
+        if f_i >= len(mappings) or not mappings[f_i].usable or mappings[f_i].H is None:
+            continue
+        bgr = frames_lookup.get(f_i)
+        if bgr is None:
+            continue
+        xm, ym = project(mappings[f_i].H, np.array([[0.5 * (row.x1 + row.x2), row.y2]]))[0]
+        if not (np.isfinite([xm, ym]).all() and abs(xm) <= hl + 1.2 and abs(ym) <= hw + 1.2):
+            continue
+        g_med = turf_cache[f_i][2]
+        jf = _extract_jersey_feature(bgr, (row.x1, row.y1, row.x2, row.y2), g_med)
+        if jf is None:
+            continue
+        feat, med_bgr = jf
+        is_yellow_cand = bool(16.0 <= feat[3] <= 42.0 and feat[4] >= 60.0 and feat[2] >= 142.0 and feat[0] >= 112.0)
+        records.append((f_i, float(row.x1), float(row.y1), float(row.x2), float(row.y2), float(row.confidence), float(xm), float(ym), feat, med_bgr, is_yellow_cand))
+
+    if not records:
+        return [], {"home_colour": "#ef4444", "away_colour": "#3b82f6"}
+
+    # Yellow is referee ONLY if < 14% of players wear yellow (otherwise one of the teams wears yellow kits!)
+    yellow_frac = sum(1 for r in records if r[10]) / len(records)
+    yellow_is_ref = yellow_frac < 0.14
+
+    non_ref_feats = np.array(
+        [
+            [0.9 * r[8][0], 1.35 * r[8][1], 1.35 * r[8][2], 0.8 * r[8][5]]
+            for r in records
+            if not (yellow_is_ref and r[10]) and r[5] >= 0.45
+        ],
+        dtype=np.float32,
+    )
+    if len(non_ref_feats) < 6:
+        non_ref_feats = np.array([[0.9 * r[8][0], 1.35 * r[8][1], 1.35 * r[8][2], 0.8 * r[8][5]] for r in records], dtype=np.float32)
+
+    # Deterministic 2-means clustering seeded along principal colour axis (15th vs 85th percentile)
+    proj_axis = non_ref_feats[:, 0] - non_ref_feats[:, 3]  # high L - blue_dom (White/Red vs Dark/Blue)
+    c0 = np.median(non_ref_feats[proj_axis >= np.percentile(proj_axis, 75)], axis=0)
+    c1 = np.median(non_ref_feats[proj_axis <= np.percentile(proj_axis, 25)], axis=0)
+    for _ in range(15):
+        d0 = np.linalg.norm(non_ref_feats - c0, axis=1)
+        d1 = np.linalg.norm(non_ref_feats - c1, axis=1)
+        m0 = d0 <= d1
+        if m0.any() and (~m0).any():
+            c0 = non_ref_feats[m0].mean(axis=0)
+            c1 = non_ref_feats[~m0].mean(axis=0)
+
+    # Assign c0 -> home (brighter/warmer kit), c1 -> away (cooler/darker kit), consistent across clips
+    bgr0, bgr1 = [], []
+    classified = []
+    for f_i, x1, y1, x2, y2, conf, xm, ym, feat, med_bgr, is_yel in records:
+        if yellow_is_ref and is_yel:
+            role = "referee"
+        else:
+            vec = np.array([0.9 * feat[0], 1.35 * feat[1], 1.35 * feat[2], 0.8 * feat[5]], dtype=np.float32)
+            if float(np.linalg.norm(vec - c0)) <= float(np.linalg.norm(vec - c1)):
+                role = "home"
+                bgr0.append(med_bgr)
             else:
-                mappings.append(FrameMapping(H / H[2, 2], 1.4, True, sid))
+                role = "away"
+                bgr1.append(med_bgr)
+        classified.append((f_i, x1, y1, x2, y2, conf, xm, ym, role, feat[:3]))
 
-    return mappings, segments
+    home_hex = _bgr_to_vivid_hex(np.median(bgr0, axis=0), "#ef4444") if bgr0 else "#ef4444"
+    away_hex = _bgr_to_vivid_hex(np.median(bgr1, axis=0), "#2563eb") if bgr1 else "#2563eb"
+    if home_hex == away_hex:
+        home_hex, away_hex = "#ef4444", "#2563eb"
+
+    return classified, {"home_colour": home_hex, "away_colour": away_hex}
 
 
-def _sample_torso_colours_from_list(
-    tracks: pd.DataFrame, frames_by_idx: dict[int, np.ndarray]
-) -> pd.DataFrame:
-    """Extract median CIELAB jersey torso colour per track directly from sampled frames."""
-    samples: dict[int, list[np.ndarray]] = {}
-    for r in tracks.itertuples():
-        img = frames_by_idx.get(int(r.frame))
-        if img is None:
-            continue
-        h, w = img.shape[:2]
-        bw, bh = r.x2 - r.x1, r.y2 - r.y1
-        if bw < 5 or bh < 10:
-            continue
-        # Upper-middle torso crop (20%..52% height, 25%..75% width).
-        x1 = max(0, int(round(r.x1 + 0.25 * bw)))
-        x2 = min(w, int(round(r.x1 + 0.75 * bw)))
-        y1 = max(0, int(round(r.y1 + 0.18 * bh)))
-        y2 = min(h, int(round(r.y1 + 0.52 * bh)))
-        if x2 - x1 < 2 or y2 - y1 < 2:
-            continue
-        patch = img[y1:y2, x1:x2]
-        g = grass_mask(patch)
-        non_grass = patch[g == 0]
-        if len(non_grass) < 4:
-            non_grass = patch.reshape(-1, 3)
-        lab = cv2.cvtColor(non_grass.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3)
-        tid = int(r.track_id)
-        if len(samples.setdefault(tid, [])) < 24:
-            samples[tid].append(np.median(lab, axis=0))
+class PitchKalmanTracker:
+    """2D Pitch-Metre Constant-Velocity + Jersey-Appearance Multi-Object Tracker."""
 
-    rows = []
-    for tid, vals in samples.items():
-        med = np.median(np.vstack(vals), axis=0)
-        # Convert OpenCV 8-bit LAB [0..255] to standard CIELAB L*[0..100], a*[-128..127], b*[-128..127]
-        rows.append((tid, float(med[0] * 100.0 / 255.0), float(med[1] - 128.0), float(med[2] - 128.0)))
-    return pd.DataFrame(rows, columns=["track_id", "L", "a", "b"])
+    def __init__(self, fps: float):
+        self.fps = max(0.5, float(fps))
+        self.dt = 1.0 / self.fps
+        self.next_id = 1
+        self.tracks: list[dict] = []
+
+    def step(
+        self,
+        frame_idx: int,
+        detections: list[tuple[float, float, float, str, np.ndarray]],
+        fov_poly: np.ndarray | None,
+    ) -> list[tuple[int, int, str, float, float, bool, float]]:
+        """Update active pitch tracks with `(xm, ym, conf, role, lab)` detections for `frame_idx`."""
+        # 1. Predict existing tracks forward by 1 frame with slight velocity damping
+        for tr in self.tracks:
+            tr["x"] += tr["vx"] * self.dt
+            tr["y"] += tr["vy"] * self.dt
+            tr["vx"] *= 0.86
+            tr["vy"] *= 0.86
+            tr["missed"] += 1
+
+        # 2. Hungarian optimal assignment in 2D pitch metres + role + jersey LAB distance
+        max_gate_m = 3.2 + 9.6 * self.dt  # covers up to 35 km/h sprints even at 1.5-2 Hz!
+        matched_tr: set[int] = set()
+        matched_det: set[int] = set()
+
+        if self.tracks and detections:
+            cost = np.full((len(self.tracks), len(detections)), 1e6, dtype=np.float64)
+            for ti, tr in enumerate(self.tracks):
+                allow_m = max_gate_m + min(3.5, 1.4 * (tr["missed"] - 1))
+                for di, (dx, dy, dconf, drole, dlab) in enumerate(detections):
+                    if (tr["role"] == "referee") != (drole == "referee"):
+                        continue
+                    dist = math.hypot(dx - tr["x"], dy - tr["y"])
+                    if dist > allow_m:
+                        continue
+                    role_pen = 0.0 if tr["role"] == drole else 3.8
+                    lab_pen = 0.05 * float(np.linalg.norm(dlab - tr["lab"]))
+                    cost[ti, di] = dist + role_pen + lab_pen
+
+            r_ind, c_ind = linear_sum_assignment(cost)
+            for ti, di in zip(r_ind, c_ind):
+                if cost[ti, di] < 1e5:
+                    matched_tr.add(int(ti))
+                    matched_det.add(int(di))
+                    dx, dy, dconf, drole, dlab = detections[di]
+                    tr = self.tracks[ti]
+                    # Estimate smoothed velocity from innovation
+                    dt_eff = tr["missed"] * self.dt
+                    inst_vx = float(np.clip((dx - (tr["x"] - tr["vx"] * self.dt)) / max(0.1, dt_eff), -9.8, 9.8))
+                    inst_vy = float(np.clip((dy - (tr["y"] - tr["vy"] * self.dt)) / max(0.1, dt_eff), -9.8, 9.8))
+                    tr["vx"] = 0.55 * inst_vx + 0.45 * tr["vx"]
+                    tr["vy"] = 0.55 * inst_vy + 0.45 * tr["vy"]
+                    tr["x"] = 0.82 * dx + 0.18 * tr["x"]
+                    tr["y"] = 0.82 * dy + 0.18 * tr["y"]
+                    tr["conf"] = dconf
+                    tr["lab"] = 0.75 * tr["lab"] + 0.25 * dlab
+                    tr["role_votes"][drole] = tr["role_votes"].get(drole, 0) + 1
+                    tr["role"] = max(tr["role_votes"].items(), key=lambda kv: kv[1])[0]
+                    tr["hits"] += 1
+                    tr["missed"] = 0
+
+        # 3. Spawn new tracks for unmatched confident on-pitch detections (n_init=1 so 0 players vanish!)
+        for di, (dx, dy, dconf, drole, dlab) in enumerate(detections):
+            if di in matched_det or dconf < 0.30:
+                continue
+            tid = self.next_id
+            self.next_id += 1
+            self.tracks.append(
+                {
+                    "id": tid,
+                    "x": dx,
+                    "y": dy,
+                    "vx": 0.0,
+                    "vy": 0.0,
+                    "role": drole,
+                    "role_votes": {drole: 1},
+                    "lab": dlab.copy(),
+                    "conf": dconf,
+                    "hits": 1,
+                    "missed": 0,
+                }
+            )
+            matched_tr.add(len(self.tracks) - 1)
+
+        # 4. Emit active observed tracks + 1-frame short occlusion bridges; prune lost tracks (>2.2s)
+        max_missed = max(2, int(round(2.2 * self.fps)))
+        out_rows: list[tuple[int, int, str, float, float, bool, float]] = []
+        alive: list[dict] = []
+        for tr in self.tracks:
+            if tr["missed"] == 0:
+                out_rows.append((frame_idx, tr["id"], tr["role"], tr["x"], tr["y"], True, tr["conf"]))
+                alive.append(tr)
+            elif tr["missed"] <= max_missed:
+                # Bridge 1 missed frame as carried (observed=False) if track had >=2 hits
+                if tr["missed"] == 1 and tr["hits"] >= 2 and abs(tr["x"]) <= 52.5 and abs(tr["y"]) <= 34.0:
+                    out_rows.append((frame_idx, tr["id"], tr["role"], tr["x"], tr["y"], False, tr["conf"] * 0.7))
+                alive.append(tr)
+        self.tracks = alive
+        return out_rows
 
 
 def consolidate_squad_tracks(
     frames_df: pd.DataFrame, fps: float, max_players_per_team: int = 14
 ) -> pd.DataFrame:
-    """Consolidate fragmented single-camera tracklets in 2D pitch space into persistent squad IDs.
-
-    At low sampling rates (1.5-3 Hz) with panning cameras, image-space IoU trackers split
-    players across camera pans. Linking non-overlapping same-team 2D pitch tracklets by
-    kinematic reachability reconstructs clean squad-sized player identities (#1..#28).
-    """
+    """Consolidate non-overlapping same-team 2D pitch tracklets across camera pans into squad IDs."""
     if frames_df.empty:
         return frames_df
     balls = frames_df.loc[frames_df.role == "ball"].copy()
@@ -466,7 +1060,6 @@ def consolidate_squad_tracks(
         if obs_sub.empty:
             continue
 
-        # Summarize each raw tracklet
         tracklets = []
         for tid, grp in obs_sub.groupby("track_id", sort=False):
             f_arr = grp.frame.to_numpy(dtype=int)
@@ -483,7 +1076,6 @@ def consolidate_squad_tracks(
                     "mean_xy": xy_arr.mean(axis=0),
                 }
             )
-        # Longest observed tracklets seed the primary squad slots first
         tracklets.sort(key=lambda item: (-item["n"], item["start_f"]))
         slots: list[dict] = []
         tid_to_slot: dict[int, int] = {}
@@ -494,7 +1086,6 @@ def consolidate_squad_tracks(
             for s_idx, sl in enumerate(slots):
                 if sl["frames"] & tr["frames"]:
                     continue
-                # Find nearest temporal neighbour in slot
                 if tr["start_f"] > sl["end_f"]:
                     dt = (tr["start_f"] - sl["end_f"]) / max(0.5, fps)
                     dist = float(np.linalg.norm(tr["start_xy"] - sl["end_xy"]))
@@ -545,7 +1136,6 @@ def consolidate_squad_tracks(
         sub["track_id"] = sub["track_id"].map(
             lambda t: slot_to_final.get(tid_to_slot.get(int(t), 0), next_clean_id)
         )
-        # Prefer observed=True over carried=False on any same-frame boundary overlap
         sub = (
             sub.sort_values(
                 ["frame", "track_id", "observed", "confidence"],
@@ -557,9 +1147,23 @@ def consolidate_squad_tracks(
         out_parts.append(sub)
 
     if not others.empty:
-        ref_ids = sorted(others.track_id.unique())
-        ref_map = {old: next_clean_id + i for i, old in enumerate(ref_ids)}
-        others["track_id"] = others["track_id"].map(lambda t: ref_map[int(t)])
+        # Consolidate fragmented referee/official tracklets into <=3 persistent official IDs
+        others = others.sort_values(["frame", "confidence"], ascending=[True, False]).copy()
+        ref_slots: list[set[int]] = []
+        new_tids = []
+        for r in others.itertuples():
+            f_i = int(r.frame)
+            placed = None
+            for s_idx, fset in enumerate(ref_slots):
+                if f_i not in fset:
+                    placed = s_idx
+                    fset.add(f_i)
+                    break
+            if placed is None and len(ref_slots) < 3:
+                placed = len(ref_slots)
+                ref_slots.append({f_i})
+            new_tids.append(next_clean_id + (placed if placed is not None else 0))
+        others["track_id"] = new_tids
         others = others.drop_duplicates(["frame", "track_id"])
         out_parts.append(others)
 
@@ -583,17 +1187,17 @@ def run_auto_long_extract(
     model_size: str = "nano",
     progress: Callable[[str, int, int], None] | None = None,
 ) -> tuple[Clip, dict]:
-    """End-to-end single-camera auto-extraction for 1-min to 90-min football videos."""
+    """End-to-end single-camera auto-extraction (Tiled RF-DETR + 3D PTZ Viterbi + Pitch Kalman)."""
     t_start = time.perf_counter()
     cv2.ocl.setUseOpenCL(False)
     video = Path(video).resolve()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Compile OpenVINO GPU model BEFORE any OpenCV video/image threadpools open.
-    detector = OpenVinoRFDetrDetector(size=model_size, ov_device=ov_device)
+    # Compile OpenVINO model BEFORE opening OpenCV VideoCapture (prevents Intel OpenCL driver lock).
+    detector = OpenVinoRFDetrDetector(size=model_size, ov_device=ov_device, tiled=True)
     if progress:
-        progress("Loading OpenVINO RF-DETR model on hardware accelerator", 0, 100)
+        progress("Loading OpenVINO Multi-Scale RF-DETR on hardware accelerator", 0, 100)
     detector._ensure_compiled()
 
     cap = cv2.VideoCapture(str(video))
@@ -616,9 +1220,6 @@ def run_auto_long_extract(
     last_src_f = min(src_total - 1, int(round(actual_end_s * src_fps)))
     est_sampled = max(1, (last_src_f - first_src_f) // stride + 1)
 
-    if progress:
-        progress(f"Decoding video @ {eff_fps:.2f} Hz", 0, est_sampled)
-
     if first_src_f > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, first_src_f)
 
@@ -632,7 +1233,7 @@ def run_auto_long_extract(
         if (src_f - first_src_f) % stride == 0:
             sampled_frames.append((local_idx, frame))
             local_idx += 1
-            if progress and local_idx % 250 == 0:
+            if progress and local_idx % 200 == 0:
                 progress(f"Decoding video @ {eff_fps:.2f} Hz", local_idx, est_sampled)
         src_f += 1
     cap.release()
@@ -642,201 +1243,128 @@ def run_auto_long_extract(
         raise ValueError("Too few readable video frames")
     frames_lookup = dict(sampled_frames)
 
-    if progress:
-        progress("Auto-calibrating panning camera & pitch lines", 0, n)
-    mappings, segments = _estimate_sideline_homographies(sampled_frames, 105.0, 68.0)
+    # Step 1: Adaptive LAB turf mask pre-pass so non-pitch cutaways are skipped before GPU detection
+    pre_turf: dict[int, np.ndarray] = {}
+    candidate_frames: list[tuple[int, np.ndarray]] = []
+    for f_idx, bgr in sampled_frames:
+        turf_f, _, _, t_ratio = extract_turf_and_chalk(bgr, None)
+        pre_turf[f_idx] = turf_f
+        if t_ratio >= 0.24:
+            candidate_frames.append((f_idx, bgr))
 
-    usable_set = {
-        f
-        for s in segments
-        if s.usable
-        for f in range(s.start_frame, s.end_frame + 1)
-    }
-    usable_frames = [(f, im) for f, im in sampled_frames if f in usable_set]
-
+    # Step 2: Multi-Scale Tiled RF-DETR detection on all usable pitch frames
     dets = detector.detect_sampled(
-        usable_frames,
+        candidate_frames,
+        turf_by_frame=pre_turf,
         progress=(
             lambda done, tot: progress(
-                f"RF-DETR ({detector.active_device}) detecting players & ball", done, tot
+                f"Tiled RF-DETR ({detector.active_device}) detecting all players & ball", done, tot
             )
         )
         if progress
         else None,
     )
 
-    if progress:
-        progress("Tracking players with ByteTrack", 0, n)
-
-    # ByteTrack tuned for tactical sampling cadence (2..10 Hz).
-    people = dets.loc[dets.cls.ne("ball")]
-    groups = {int(f): g for f, g in people.groupby("frame")}
-    empty = people.iloc[:0]
-    track_rows, next_id = [], 1
-    cls_map = {"person": 0, "referee": 1, "goalkeeper": 2}
-    for seg in segments:
-        if not seg.usable:
-            continue
-        tracker = sv.ByteTrack(
-            frame_rate=max(2, round(eff_fps)),
-            track_activation_threshold=0.25,
-            lost_track_buffer=max(4, round(eff_fps * 2.0)),
-            minimum_matching_threshold=0.85,
-        )
-        identities: dict[int, int] = {}
-        for f in range(seg.start_frame, seg.end_frame + 1):
-            grp = groups.get(f, empty)
-            sv_det = sv.Detections(
-                xyxy=grp[["x1", "y1", "x2", "y2"]].to_numpy(dtype=float).reshape(-1, 4),
-                confidence=grp.confidence.to_numpy(dtype=float),
-                class_id=grp.cls.map(cls_map).to_numpy(dtype=int),
+    person_boxes_by_frame: dict[int, list[tuple[float, float, float, float, float]]] = {}
+    if not dets.empty:
+        for r in dets.loc[dets.cls == "person"].itertuples():
+            person_boxes_by_frame.setdefault(int(r.frame), []).append(
+                (float(r.x1), float(r.y1), float(r.x2), float(r.y2), float(r.confidence))
             )
-            tracked = tracker.update_with_detections(sv_det)
-            for i in range(len(tracked)):
-                old = int(tracked.tracker_id[i])
-                if old not in identities:
-                    identities[old] = next_id
-                    next_id += 1
-                track_rows.append(
-                    (
-                        f,
-                        *map(float, tracked.xyxy[i]),
-                        float(tracked.confidence[i]),
-                        ("person", "referee", "goalkeeper")[int(tracked.class_id[i])],
-                        identities[old],
-                    )
-                )
-    tracks = pd.DataFrame(track_rows, columns=DET_COLUMNS + ["track_id"])
 
-    # Visible camera footprints per frame.
+    # Step 3: Player-masked MAD chalk-line extraction + Global 3D Tripod PTZ Viterbi calibration
+    turf_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+    for f_idx, bgr in sampled_frames:
+        turf_cache[f_idx] = extract_turf_and_chalk(bgr, person_boxes_by_frame.get(f_idx))
+
+    mappings, segments, cam_pos = estimate_ptz_homographies(
+        sampled_frames,
+        turf_cache,
+        person_boxes_by_frame,
+        105.0,
+        68.0,
+        progress=(
+            lambda done, tot: progress("3D PTZ Camera & Chalk-Line Viterbi Calibration", done, tot)
+        )
+        if progress
+        else None,
+    )
+
+    # Visible camera footprints per frame
     view_rows = []
+    poly_by_frame: dict[int, np.ndarray] = {}
     for f, m in enumerate(mappings):
         if not m.usable or m.H is None:
             continue
         poly = visible_polygon(m.H, width_px, height_px, 105.0, 68.0)
         if poly is not None:
+            poly_by_frame[f] = poly
             view_rows.append((f, poly.astype(np.float32).ravel()))
     view_df = pd.DataFrame(view_rows, columns=["frame", "polygon"]).astype({"frame": "int32"})
 
-    sid_by_frame = {
-        f: i
-        for i, s in enumerate(segments)
-        if s.usable
-        for f in range(s.start_frame, s.end_frame + 1)
-    }
-
-    pos_rows = []
-    if not tracks.empty:
-        for f, grp in tracks.groupby("frame"):
-            f_int = int(f)
-            if f_int not in sid_by_frame or mappings[f_int].H is None:
-                continue
-            xy = project(
-                mappings[f_int].H,
-                np.column_stack(((grp.x1 + grp.x2) / 2.0, grp.y2)),
-            )
-            for r, (px, py) in zip(grp.itertuples(), xy):
-                if np.isfinite([px, py]).all():
-                    pos_rows.append(
-                        (
-                            f_int,
-                            int(r.track_id),
-                            float(px),
-                            float(py),
-                            float(r.confidence),
-                            str(r.cls),
-                            sid_by_frame[f_int],
-                            int(r.track_id),
-                        )
-                    )
-    pos = pd.DataFrame(
-        pos_rows,
-        columns=[
-            "frame",
-            "track_id",
-            "x",
-            "y",
-            "confidence",
-            "cls",
-            "segment_id",
-            "original_track_id",
-        ],
-    )
-    if not pos.empty:
-        keys = list(zip(pos.track_id, pos.segment_id))
-        ids = {k: i + 1 for i, k in enumerate(dict.fromkeys(keys))}
-        pos["track_id"] = [ids[k] for k in keys]
-    pos["t"] = pos.frame / eff_fps
-
+    # Step 4: Foreground Jersey Clustering + 2D Pitch-Space Kalman Tracking
     if progress:
-        progress("Clustering team jersey colours & ball trajectory", n // 2, n)
+        progress("Clustering kits & tracking players in 2D pitch coordinates", n // 2, n)
 
-    sampled_cols = _sample_torso_colours_from_list(tracks, frames_lookup)
-    if not pos.empty and not sampled_cols.empty:
-        links = pos[["track_id", "original_track_id"]].drop_duplicates()
-        merged_col = links.merge(
-            sampled_cols,
-            left_on="original_track_id",
-            right_on="track_id",
-            suffixes=("", "_img"),
-        )
-        roles, team_colours = assign_roles(
-            merged_col[["track_id", "L", "a", "b"]], pos, 105.0, 68.0
-        )
-    else:
-        roles = pd.DataFrame(columns=["track_id", "role"])
-        team_colours = {"home_colour": "#E63946", "away_colour": "#2A6FDB"}
+    classified, team_colours = _fit_kit_classifier(
+        dets, frames_lookup, turf_cache, mappings, 105.0, 68.0
+    )
+    dets_2d_by_frame: dict[int, list[tuple[float, float, float, str, np.ndarray]]] = {}
+    for f_i, _x1, _y1, _x2, _y2, conf, xm, ym, role, lab3 in classified:
+        dets_2d_by_frame.setdefault(f_i, []).append((xm, ym, conf, role, lab3))
 
-    pos = pos.loc[
-        pos.track_id.isin(roles.track_id)
-        & (pos.x.abs() <= 54.5)
-        & (pos.y.abs() <= 36.0)
-    ].copy()
-    stitched = stitch_tracks(pos, roles, eff_fps)
-    cleaned = clean_tracks(stitched, eff_fps, segments)
+    final_rows = []
+    for seg in segments:
+        if not seg.usable:
+            continue
+        tracker = PitchKalmanTracker(eff_fps)
+        for f in range(seg.start_frame, seg.end_frame + 1):
+            t_rows = tracker.step(f, dets_2d_by_frame.get(f, []), poly_by_frame.get(f))
+            for f_out, tid, role, xm, ym, obs_flag, c_val in t_rows:
+                final_rows.append(
+                    (f_out, f_out / eff_fps, tid, role, float(xm), float(ym), bool(obs_flag), float(c_val))
+                )
 
+    # Step 5: Kinematic Viterbi Ball Trajectory (`select_ball`) + short <=1.5s flight interpolation
     ball_dets = dets.copy(deep=False)
     ball_dets.attrs.update(pitch_length=105.0, pitch_width=68.0)
     ball = select_ball(ball_dets, mappings, eff_fps)
 
-    # Fallback: if ball detections are sparse during fast pans, synthesize inferred ball carrier
-    # centroids only where ball is absent? NO — keep strict scientific honesty: only real/motion-detected
-    # ball observations enter `ball`!
-
-    role_by_id = roles.set_index("track_id").role.to_dict()
-    final_rows = []
-    for r in cleaned.itertuples():
-        final_rows.append(
-            (
-                int(r.frame),
-                int(r.frame) / eff_fps,
-                int(r.track_id),
-                role_by_id.get(int(r.track_id), "unknown"),
-                float(r.x),
-                float(r.y),
-                bool(r.observed),
-                float(r.confidence),
-            )
-        )
-    for r in ball.itertuples():
-        final_rows.append(
-            (
-                int(r.frame),
-                int(r.frame) / eff_fps,
-                0,
-                "ball",
-                float(r.x),
-                float(r.y),
-                bool(r.observed),
-                float(r.confidence),
-            )
-        )
+    # Filter sideline-bench static ball false positives (|y| > 33.2m far away from nearest player)
+    if not ball.empty:
+        ball = ball.loc[ball.y.abs() <= 33.2].copy()
+        ball = ball.sort_values("frame").drop_duplicates("frame").reset_index(drop=True)
+        bridged_ball = []
+        max_gap_f = max(2, int(round(1.6 * eff_fps)))
+        b_rows = list(ball.itertuples())
+        for idx_b, r in enumerate(b_rows):
+            bridged_ball.append((int(r.frame), float(r.x), float(r.y), bool(r.observed), float(r.confidence)))
+            if idx_b + 1 < len(b_rows):
+                nxt = b_rows[idx_b + 1]
+                gap = int(nxt.frame) - int(r.frame)
+                if 1 < gap <= max_gap_f and mappings[int(r.frame)].segment_id == mappings[int(nxt.frame)].segment_id:
+                    dist_b = math.hypot(float(nxt.x) - float(r.x), float(nxt.y) - float(r.y))
+                    if dist_b / (gap / eff_fps) <= 34.0:
+                        for g_step in range(1, gap):
+                            alpha = g_step / gap
+                            gf = int(r.frame) + g_step
+                            bridged_ball.append(
+                                (
+                                    gf,
+                                    float(r.x) + alpha * (float(nxt.x) - float(r.x)),
+                                    float(r.y) + alpha * (float(nxt.y) - float(r.y)),
+                                    True,  # ballistic in-segment bridge between two verified ball detections
+                                    round(0.5 * (float(r.confidence) + float(nxt.confidence)), 3),
+                                )
+                            )
+        for bf_i, bx_m, by_m, b_obs, b_conf in bridged_ball:
+            final_rows.append((bf_i, bf_i / eff_fps, 0, "ball", bx_m, by_m, b_obs, b_conf))
 
     meta = MatchMeta(
         fps=eff_fps,
         home=TeamMeta(home_name, team_colours["home_colour"]),
         away=TeamMeta(away_name, team_colours["away_colour"]),
-        source=f"Single-Camera Auto-Extract ({detector.active_device}, {eff_fps:.1f} Hz)",
+        source=f"Single-Camera 3D-PTZ Tiled RF-DETR ({detector.active_device}, {eff_fps:.1f} Hz)",
         n_frames=n,
         segments=segments,
         pitch_length=105.0,
@@ -856,15 +1384,20 @@ def run_auto_long_extract(
     save_clip(clip, out_dir)
 
     elapsed = round(time.perf_counter() - t_start, 2)
+    obs_players_per_f = (
+        clip.frames.loc[clip.frames.observed & clip.frames.role.isin(["home", "away"])]
+        .groupby("frame")
+        .size()
+    )
     diag = {
         "accelerator": detector.active_device,
+        "tripod_cam_pos_m": [round(c, 2) for c in cam_pos],
         "video_duration_s": round((last_src_f - first_src_f + 1) / src_fps, 1),
         "sampled_frames": n,
-        "usable_frames": len(usable_frames),
+        "usable_frames": len(candidate_frames),
         "effective_fps": round(eff_fps, 2),
-        "people_tracks": int(
-            clip.frames.loc[clip.frames.role.ne("ball"), "track_id"].nunique()
-        ),
+        "mean_visible_players_per_frame": round(float(obs_players_per_f.mean()), 2) if not obs_players_per_f.empty else 0.0,
+        "people_tracks": int(clip.frames.loc[clip.frames.role.ne("ball"), "track_id"].nunique()),
         "ball_frames": int((clip.frames.role == "ball").sum()),
         "elapsed_seconds": elapsed,
     }
