@@ -447,6 +447,111 @@ def _run_extraction_job(state: StudioState, job_id: str, payload: dict) -> None:
         update(status="failed", stage="Error", error=str(exc))
 
 
+def _run_auto_extract_job(state: StudioState, job_id: str, payload: dict) -> None:
+    def update(**kwargs):
+        with state.lock:
+            state.jobs[job_id].update(kwargs)
+
+    try:
+        from .extract.long_match import run_auto_long_extract
+
+        video_path_str = payload.get("video_path")
+        session_id = payload.get("session_id")
+        if video_path_str and Path(video_path_str).is_file():
+            video_path = Path(video_path_str)
+            default_title = video_path.stem
+        elif session_id:
+            with state.lock:
+                sess = state.sessions.get(session_id)
+            if not sess or "cam1" not in sess:
+                raise ValueError("Upload a video or choose a local video file first")
+            video_path = Path(sess["cam1"]["path"])
+            default_title = sess.get("title") or video_path.stem
+        else:
+            raise ValueError("No video_path or session_id supplied")
+
+        slug = _slugify(payload.get("title") or default_title)
+        out_root = state.build_dir / slug
+        start_s = float(payload.get("start_s") or 0.0)
+        end_raw = str(payload.get("end_s") or "").strip()
+        end_s = float(end_raw) if end_raw else None
+        sample_fps = float(payload.get("sample_fps") or 2.0)
+        home_name = (payload.get("home_name") or "Home").strip() or "Home"
+        away_name = (payload.get("away_name") or "Away").strip() or "Away"
+        home_attacks = payload.get("home_attacks") or None
+        if home_attacks == "auto":
+            home_attacks = None
+
+        update(status="running", stage="Initializing OpenVINO GPU Auto-Extractor...", pct=5)
+
+        def prog(stage_name: str, i: int, n: int):
+            frac = (i / max(1, n)) if n else 1.0
+            update(stage=stage_name, pct=min(94, max(6, round(8 + 86 * frac))))
+
+        run_auto_long_extract(
+            video=video_path,
+            out_dir=out_root,
+            start_s=start_s,
+            end_s=end_s,
+            sample_fps=sample_fps,
+            home_name=home_name,
+            away_name=away_name,
+            home_attacks=home_attacks,
+            progress=prog,
+        )
+        update(stage="Computing SofaScore / FotMob Pro Analytics...", pct=97)
+        state.get_bundle(slug, out_root)
+        update(status="completed", stage="Complete", pct=100, result_clip=slug)
+    except Exception as exc:
+        update(status="failed", stage="Error", error=str(exc))
+
+
+def _run_export_mp4_job(state: StudioState, job_id: str, payload: dict) -> None:
+    def update(**kwargs):
+        with state.lock:
+            state.jobs[job_id].update(kwargs)
+
+    try:
+        from .export import render_video
+        from .renderer import RenderOptions
+
+        cid = payload["clip_id"]
+        clips = discover_clips(state.build_dir)
+        if cid not in clips:
+            raise ValueError(f"Unknown clip: {cid}")
+        clip = load_clip(clips[cid])
+        exports_dir = state.build_dir / "exports"
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = exports_dir / f"{_slugify(cid)}.mp4"
+
+        opts = RenderOptions(
+            width=1920,
+            height=1080,
+            trails=True,
+            shape=bool(payload.get("shape", False)),
+            control=bool(payload.get("control", True)),
+            lines=bool(payload.get("lines", True)),
+            labels="speed",
+        )
+        update(status="running", stage="Encoding 1080p H.264 Tactical MP4...", pct=5)
+
+        def prog(i: int, total: int):
+            update(
+                stage=f"Encoding 1080p MP4 ({i}/{total} frames)",
+                pct=min(99, round(5 + 94 * (i / max(1, total)))),
+            )
+
+        render_video(clip, out_mp4, opts, progress=prog)
+        update(
+            status="completed",
+            stage="MP4 Export Complete",
+            pct=100,
+            output_path=str(out_mp4.resolve()),
+        )
+    except Exception as exc:
+        update(status="failed", stage="Error", error=str(exc))
+
+
 def _make_handler(state: StudioState):
     ui_path = Path(__file__).with_name("studio_ui.html")
 
@@ -569,6 +674,14 @@ def _make_handler(state: StudioState):
                         )
                     except Exception:
                         continue
+                # Prioritize full / 30-min matches and dual-camera clips at the top of the library
+                items.sort(
+                    key=lambda c: (
+                        -(1 if c["duration_s"] >= 300 else 0),
+                        -(1 if c["camera_mode"] == "dual_camera" else 0),
+                        -c["duration_s"],
+                    )
+                )
                 self._send_json({"clips": items})
                 return
 
@@ -722,6 +835,115 @@ def _make_handler(state: StudioState):
                     )
                     t.start()
                     self._send_json({"job_id": job_id})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if route == "/api/jobs/auto-extract":
+                try:
+                    body = self._read_json()
+                    job_id = uuid.uuid4().hex[:10]
+                    with state.lock:
+                        state.jobs[job_id] = {
+                            "job_id": job_id,
+                            "status": "queued",
+                            "stage": "Starting 1-Click Auto-Extract...",
+                            "pct": 2,
+                            "error": None,
+                            "result_clip": None,
+                        }
+                    threading.Thread(
+                        target=_run_auto_extract_job,
+                        args=(state, job_id, body),
+                        daemon=True,
+                    ).start()
+                    self._send_json({"job_id": job_id})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if route == "/api/jobs/export-mp4":
+                try:
+                    body = self._read_json()
+                    job_id = uuid.uuid4().hex[:10]
+                    with state.lock:
+                        state.jobs[job_id] = {
+                            "job_id": job_id,
+                            "status": "queued",
+                            "stage": "Preparing 1080p MP4 encoder...",
+                            "pct": 2,
+                            "error": None,
+                            "output_path": None,
+                        }
+                    threading.Thread(
+                        target=_run_export_mp4_job,
+                        args=(state, job_id, body),
+                        daemon=True,
+                    ).start()
+                    self._send_json({"job_id": job_id})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if route == "/api/desktop/export-report":
+                try:
+                    body = self._read_json()
+                    cid = body["clip_id"]
+                    clips = discover_clips(state.build_dir)
+                    if cid not in clips:
+                        self._send_json({"error": "Unknown clip"}, 404)
+                        return
+                    exports_dir = state.build_dir / "exports"
+                    exports_dir.mkdir(parents=True, exist_ok=True)
+                    out_html = exports_dir / f"{_slugify(cid)}_match_report.html"
+                    export_static_report(clips[cid], out_html, title=f"OpenPitch Report · {cid}")
+                    self._send_json({"output_path": str(out_html.resolve())})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if route == "/api/desktop/reveal":
+                try:
+                    import subprocess, sys
+
+                    body = self._read_json()
+                    target = Path(body.get("path") or state.build_dir)
+                    if not target.exists():
+                        target = state.build_dir
+                    if sys.platform == "win32":
+                        if target.is_file():
+                            subprocess.Popen(["explorer.exe", f"/select,{target.resolve()}"])
+                        else:
+                            os.startfile(str(target.resolve()))
+                    self._send_json({"ok": True, "path": str(target.resolve())})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if route == "/api/desktop/open-pygame":
+                try:
+                    import subprocess, sys
+
+                    body = self._read_json()
+                    cid = body["clip_id"]
+                    clips = discover_clips(state.build_dir)
+                    if cid not in clips:
+                        self._send_json({"error": "Unknown clip"}, 404)
+                        return
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "pitch_replay.cli",
+                            "view",
+                            str(clips[cid]),
+                            "--control",
+                            "--lines",
+                            "--labels",
+                            "speed",
+                        ]
+                    )
+                    self._send_json({"ok": True})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 400)
                 return

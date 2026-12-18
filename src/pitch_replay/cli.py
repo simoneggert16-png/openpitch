@@ -123,6 +123,25 @@ def _parser():
     report_p.add_argument("folders", type=Path, nargs="+")
     report_p.add_argument("-o", type=Path, required=True)
     report_p.add_argument("--title", default="OpenPitch Match Center")
+
+    desktop_p = sub.add_parser(
+        "desktop", help="launch standalone native OpenPitch Desktop Application window"
+    )
+    desktop_p.add_argument("--dir", type=Path, default=Path("build"))
+    desktop_p.add_argument("--port", type=int, default=0)
+
+    auto_p = sub.add_parser(
+        "auto-extract", help="zero-click single-camera extraction for 1-90 min matches (OpenVINO GPU/CPU)"
+    )
+    auto_p.add_argument("video", type=Path)
+    auto_p.add_argument("-o", type=Path, required=True)
+    auto_p.add_argument("--start", type=float, default=0.0)
+    auto_p.add_argument("--end", type=float)
+    auto_p.add_argument("--sample-fps", type=float, default=2.0)
+    auto_p.add_argument("--home-name", default="Home")
+    auto_p.add_argument("--away-name", default="Away")
+    auto_p.add_argument("--home-attacks", choices=["left", "right"])
+    auto_p.add_argument("--ov-device", default="AUTO")
     return parser
 
 
@@ -307,6 +326,29 @@ def main(argv: list[str] | None = None) -> int:
 
             out = export_static_report(args.folders, args.o, title=args.title)
             print(f"Saved interactive Match Center report to {out}")
+        elif args.command == "desktop":
+            from .desktop import run_desktop_app
+
+            return run_desktop_app(build_dir=args.dir, port=args.port)
+        elif args.command == "auto-extract":
+            from .extract.long_match import run_auto_long_extract
+
+            def prog(stage, i, n):
+                print(f"{stage}: {i}/{n}", flush=True)
+
+            _, diag = run_auto_long_extract(
+                video=args.video,
+                out_dir=args.o,
+                start_s=args.start,
+                end_s=args.end,
+                sample_fps=args.sample_fps,
+                home_name=args.home_name,
+                away_name=args.away_name,
+                home_attacks=args.home_attacks,
+                ov_device=args.ov_device,
+                progress=prog,
+            )
+            print(json.dumps(diag, indent=2))
         else:
             dimensions = (
                 _size(args.size or ("3840x1080" if args.side_by_side else "1920x1080"))

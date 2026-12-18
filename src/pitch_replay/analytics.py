@@ -285,6 +285,7 @@ def _infer_formation_and_roles(
     directions: dict[str, int],
     length: float,
     width: float,
+    obs_counts: dict[int, int] | None = None,
 ) -> tuple[dict[str, str], dict[int, str]]:
     """Infer tactical positions (GK/DF/MF/FW) and team formation strings."""
     roles_out: dict[int, str] = {}
@@ -315,8 +316,16 @@ def _infer_formation_and_roles(
             formations[team] = "GK only"
             continue
 
-        xs = np.array([m[1] for m in outfield], dtype=float)
-        x_min, x_max = float(xs.min()), float(xs.max())
+        # Select at most 10 primary outfield starters (most observed frames) for the 3-line formation string,
+        # while still assigning positional roles to every tracked player/substitute.
+        if len(outfield) > 10 and obs_counts:
+            starters = sorted(outfield, key=lambda m: -obs_counts.get(m[0], 0))[:10]
+            starters.sort(key=lambda item: item[1])
+        else:
+            starters = outfield[:10]
+
+        xs_all = np.array([m[1] for m in outfield], dtype=float)
+        x_min, x_max = float(xs_all.min()), float(xs_all.max())
         span = max(1.0, x_max - x_min)
 
         def lateral_role(ay_val: float, line_tag: str) -> str:
@@ -340,7 +349,7 @@ def _infer_formation_and_roles(
                 return "RW"
             return "ST"
 
-        if len(outfield) < 6 or span < 8.0:
+        if len(starters) < 6 or span < 8.0:
             for tid, ax_val, ay_val in outfield:
                 rel = (ax_val - x_min) / span if span >= 4.0 else 0.5
                 tag = "DF" if rel < 0.34 else ("MF" if rel < 0.70 else "FW")
@@ -348,14 +357,13 @@ def _infer_formation_and_roles(
             formations[team] = f"Partial ({len(members)} visible)"
             continue
 
-        # Partition outfielders into 3 tactical lines (DF - MF - FW) via optimal 1D splits.
-        n_out = len(outfield)
+        # Partition primary outfielders (<= 10) into 3 tactical lines (DF - MF - FW) via optimal 1D splits.
+        xs = np.array([m[1] for m in starters], dtype=float)
+        n_out = len(starters)
         best_split = (max(1, round(n_out * 0.4)), max(2, round(n_out * 0.75)))
         best_sse = float("inf")
-        for i in range(2, max(3, n_out - 2)):
-            for j in range(i + 1, max(i + 2, n_out)):
-                if j >= n_out:
-                    continue
+        for i in range(2, max(3, n_out - 1)):
+            for j in range(i + 1, n_out):
                 g1, g2, g3 = xs[:i], xs[i:j], xs[j:]
                 if len(g1) == 0 or len(g2) == 0 or len(g3) == 0:
                     continue
@@ -369,8 +377,10 @@ def _infer_formation_and_roles(
                     best_split = (i, j)
 
         i_sp, j_sp = best_split
-        for idx, (tid, _, ay_val) in enumerate(outfield):
-            tag = "DF" if idx < i_sp else ("MF" if idx < j_sp else "FW")
+        cut1 = 0.5 * (xs[i_sp - 1] + xs[i_sp])
+        cut2 = 0.5 * (xs[j_sp - 1] + xs[j_sp])
+        for tid, ax_val, ay_val in outfield:
+            tag = "DF" if ax_val <= cut1 else ("MF" if ax_val <= cut2 else "FW")
             roles_out[tid] = lateral_role(ay_val, tag)
         d_cnt, m_cnt, f_cnt = i_sp, j_sp - i_sp, n_out - j_sp
         suffix = "" if n_out >= 9 else f" ({len(members)} vis)"
@@ -408,7 +418,8 @@ def full_analytics(clip: Clip) -> dict:
         int(r.frame): (float(r.x), float(r.y)) for r in balls_obs.itertuples()
     }
 
-    owners = possession(clip)
+    poss_radius = 2.5 if fps >= 6.0 else 3.8
+    owners = possession(clip, radius_m=poss_radius)
     spells = _detect_possession_spells(clip, owners, frame_lookup)
 
     # Ball speed series for release/shot detection.
@@ -891,8 +902,9 @@ def full_analytics(clip: Clip) -> dict:
                     last_duel_frame = f
 
     # 5. Physical Performance: 5 FIFA Speed Zones + High-Intensity Accelerations/Decelerations.
-    kinetics = track_kinematics(clip)
-    sm_speed = smoothed_speed(clip)
+    phys_max_mps = 10.4  # 37.4 km/h physiological football sprint ceiling
+    kinetics = track_kinematics(clip, max_speed=phys_max_mps)
+    sm_speed = smoothed_speed(clip, max_speed=phys_max_mps)
     sprint_df = sprints(clip)
     sprint_counts = sprint_df.groupby("track_id").size().to_dict() if not sprint_df.empty else {}
 
@@ -1049,9 +1061,11 @@ def full_analytics(clip: Clip) -> dict:
 
     # 7. Player Centroids, Tactical Roles, Formations & SofaScore/FotMob 3.0-10.0 Ratings.
     player_centroids: dict[int, tuple[str, float, float]] = {}
+    player_obs_counts: dict[int, int] = {}
     for tid, grp in players_obs.groupby("track_id", sort=False):
         tid_int = int(tid)
         if tid_int in p_stats:
+            player_obs_counts[tid_int] = len(grp)
             player_centroids[tid_int] = (
                 p_stats[tid_int]["team"],
                 float(grp.x.mean()),
@@ -1059,7 +1073,7 @@ def full_analytics(clip: Clip) -> dict:
             )
 
     formations, tactical_roles = _infer_formation_and_roles(
-        player_centroids, directions, length, width
+        player_centroids, directions, length, width, obs_counts=player_obs_counts
     )
 
     players_report = []

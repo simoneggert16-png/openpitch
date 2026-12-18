@@ -8,4 +8,5 @@ build/
 dist/
 .DS_Store
 *.mp4
+*.exe
 .ruff_cache/

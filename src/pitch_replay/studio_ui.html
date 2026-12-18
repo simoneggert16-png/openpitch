@@ -225,6 +225,9 @@ button, select, input {
   grid-template-columns: 1.35fr 1fr;
   gap: 16px;
 }
+.replay-grid > *, .stats-columns > *, .upload-grid > *, .calib-workspace > * {
+  min-width: 0;
+}
 @media (max-width: 1080px) {
   .replay-grid { grid-template-columns: 1fr; }
   .scoreboard { grid-template-columns: 1fr; text-align: center; }
@@ -532,7 +535,11 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
   </div>
   <div class="top-controls">
     <select id="clipSelect" class="select-clip" title="Select analyzed match clip"></select>
-    <button id="btnOpenUpload" class="btn btn-primary" type="button">+ Upload Clip (1-Cam / 2-Cam)</button>
+    <button id="btnExportMp4" class="btn" type="button" title="Render 1080p H.264 Tactical MP4">Export MP4</button>
+    <button id="btnExportHtml" class="btn" type="button" title="Export standalone interactive HTML report">Export HTML</button>
+    <button id="btnNativePygame" class="btn" type="button" title="Open companion SDL2/Pygame 60fps window">Pygame 2D</button>
+    <button id="btnRevealFolder" class="btn" type="button" title="Open build folder in Explorer">Folder</button>
+    <button id="btnOpenUpload" class="btn btn-primary" type="button">+ Analyze Video</button>
   </div>
 </header>
 
@@ -615,6 +622,14 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
           <span style="font-size:0.74rem">Top: Home · Bottom: Away</span>
         </div>
         <canvas id="momentumCanvas" class="momentum-canvas" width="900" height="120"></canvas>
+      </div>
+
+      <div style="margin-top:12px">
+        <div class="section-title" style="margin-bottom:6px">
+          <span>Key Match Events &amp; Highlights (Click Event to Jump to Play)</span>
+          <span id="highlightsCount" style="font-size:0.74rem"></span>
+        </div>
+        <div id="highlightsStrip" style="display:flex;gap:6px;overflow-x:auto;padding-bottom:6px"></div>
       </div>
     </div>
 
@@ -757,6 +772,54 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
 
   <!-- TAB 4: Upload & Browser Pitch Calibration (1-Camera or 2-Camera) -->
   <section id="tabUpload" class="tab-panel">
+    <!-- Zero-Click Auto-Extract Panel for Full 30-90 Min Single-Camera Matches -->
+    <div class="card" style="margin-bottom:16px;border-color:rgba(16,185,129,0.45)">
+      <div class="stat-group-title">⚡ 1-Click Auto-Analyze Single-Camera Match (30-Min / Full Half · Zero Manual Calibration)</div>
+      <div style="font-size:0.83rem;color:var(--muted);margin-bottom:12px">
+        Automatically calibrates panning single-camera sideline footage via grass horizon, white pitch lines &amp; optical flow, runs hardware-accelerated <strong>OpenVINO RF-DETR (Intel Arc GPU / Multi-Core CPU)</strong> + ByteTrack, clusters team jerseys, and generates the full SofaScore/FotMob Match Center.
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end">
+        <div class="field-group" style="margin:0">
+          <label>Video Source (.mp4)</label>
+          <div style="display:flex;gap:6px">
+            <input id="autoVideoPath" class="input-box" style="flex:1;min-width:0" type="text" placeholder="Path or upload Cam 1 below">
+            <button id="btnPickNativeVideo" class="btn" type="button">Browse...</button>
+          </div>
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>Match / Clip Title</label>
+          <input id="autoTitle" class="input-box" type="text" placeholder="e.g. first-half-30min">
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>Home &amp; Away Names</label>
+          <div style="display:flex;gap:6px">
+            <input id="autoHomeName" class="input-box" style="width:50%" type="text" value="Home FC">
+            <input id="autoAwayName" class="input-box" style="width:50%" type="text" value="Away FC">
+          </div>
+        </div>
+        <div class="field-group" style="margin:0">
+          <label>Cadence Preset</label>
+          <select id="autoSampleFps" class="input-box">
+            <option value="1.5" selected>30–90 Min Turbo (1.5 Hz)</option>
+            <option value="2.5">5–20 Min Balanced (2.5 Hz)</option>
+            <option value="5.0">Short Clip Precision (5.0 Hz)</option>
+          </select>
+        </div>
+        <div>
+          <button id="btnRunAutoExtract" class="btn btn-primary" type="button" style="width:100%;justify-content:center;padding:9px 14px">
+            ⚡ Auto-Analyze Match
+          </button>
+        </div>
+      </div>
+      <div id="autoJobBox" style="display:none;margin-top:10px">
+        <div style="display:flex;justify-content:space-between;font-size:0.8rem;font-weight:700">
+          <span id="autoStageText">Starting...</span>
+          <span id="autoPctText">0%</span>
+        </div>
+        <div class="progress-track"><div id="autoProgressFill" class="progress-fill" style="width:0%"></div></div>
+      </div>
+    </div>
+
     <div class="card">
       <div id="staticUploadNotice" style="display:none;padding:14px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.4);margin-bottom:14px;font-size:0.88rem">
         <strong>Static Demo Preview Mode:</strong> To upload and extract your own `.mp4` football footage with RF-DETR + ByteTrack (1-Camera or 2-Camera), launch the local studio server via <code>uv run pitch-replay studio</code> or double-click <code>start_studio.bat</code>.
@@ -932,6 +995,15 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
   const $ = (id) => document.getElementById(id);
   const ratingClass = (r) => r >= 8.0 ? "r-elite" : (r >= 7.0 ? "r-good" : (r >= 6.2 ? "r-avg" : "r-low"));
   const fmtNum = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v)) ? "—" : Number(v).toFixed(d);
+  const fmtClock = (sec, totalSec = 0) => {
+    const s = Math.max(0, Number(sec) || 0);
+    if (totalSec >= 60 || s >= 60) {
+      const m = Math.floor(s / 60);
+      const rem = Math.floor(s % 60);
+      return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    }
+    return `${s.toFixed(1)}s`;
+  };
 
   // Coordinate mapper: pitch metres (-L/2..L/2, -W/2..W/2) <-> canvas pixels
   function pitchTransform(canvas, length = 105, width = 68, pad = 28) {
@@ -1329,8 +1401,8 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
     const aPoss = b.running_hud.possession_away_pct[f] ?? 0;
     const hPass = b.running_hud.passes_home[f] ?? 0;
     const aPass = b.running_hud.passes_away[f] ?? 0;
-    $("liveHudText").textContent = `Poss ${hPoss.toFixed(0)}%–${aPoss.toFixed(0)}% · Passes ${hPass}–${aPass}`;
-    $("timeReadout").textContent = `${curS.toFixed(1)}s / ${b.meta.duration_s.toFixed(1)}s`;
+    $("liveHudText").textContent = `${fmtClock(curS, b.meta.duration_s)} · Poss ${hPoss.toFixed(0)}%–${aPoss.toFixed(0)}% · Passes ${hPass}–${aPass}`;
+    $("timeReadout").textContent = `${fmtClock(curS, b.meta.duration_s)} / ${fmtClock(b.meta.duration_s, b.meta.duration_s)}`;
     $("scrubber").value = String(f);
     renderMomentum(f);
   }
@@ -1485,10 +1557,51 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
     }
 
     renderOverviewStats();
+    renderHighlightsFeed();
     renderFormationPitch();
     renderPlayersTable();
     renderTacticalBoard();
     renderPitchFrame();
+  }
+
+  function renderHighlightsFeed() {
+    const b = state.bundle;
+    const strip = $("highlightsStrip");
+    if (!b || !strip) return;
+    const ev = b.analytics.events;
+    const items = [];
+    for (const s of (ev.shots || [])) {
+      items.push({ t_s: s.t_s, frame: s.frame, prio: 3, badge: "#fbbf24", text: `⚽ ${fmtClock(s.t_s, b.meta.duration_s)} Shot #${s.shooter_id} (${s.xg.toFixed(2)} xG · ${s.ball_speed_kmh} km/h)` });
+    }
+    for (const p of (ev.passes || [])) {
+      if (p.key_pass || p.through_ball || p.line_breaking) {
+        const tag = p.key_pass ? "Key Pass" : (p.through_ball ? "Through-Ball" : "Line-Break");
+        items.push({ t_s: p.t_s, frame: p.frame, prio: p.key_pass ? 2 : 1, badge: "#10b981", text: `🎯 ${fmtClock(p.t_s, b.meta.duration_s)} ${tag} #${p.passer_id}→#${p.receiver_id}` });
+      }
+    }
+    for (const r of (ev.recoveries || [])) {
+      if (r.counterpress || r.high_recovery) {
+        const tag = r.counterpress ? "Gegenpress" : "High Recov";
+        items.push({ t_s: r.t_s, frame: r.frame, prio: 1, badge: "#38bdf8", text: `⚡ ${fmtClock(r.t_s, b.meta.duration_s)} ${tag} #${r.track_id}` });
+      }
+    }
+    items.sort((a, c) => a.t_s - c.t_s);
+    const capped = items.length > 60 ? items.filter((it, idx) => it.prio >= 2 || idx % Math.ceil(items.length / 55) === 0) : items;
+    $("highlightsCount").textContent = `${items.length} tactical events detected`;
+    if (!capped.length) {
+      strip.innerHTML = `<span class="pill">Use timeline or Attack Momentum bars above to scrub play</span>`;
+      return;
+    }
+    strip.innerHTML = capped.map((it) =>
+      `<button class="btn" data-seekf="${Math.max(0, it.frame - Math.round(1.5 * b.meta.fps))}" type="button" style="padding:4px 9px;font-size:0.76rem;border-color:${it.badge}55;white-space:nowrap">${it.text}</button>`
+    ).join("");
+    strip.querySelectorAll("button[data-seekf]").forEach((btn) => {
+      btn.onclick = () => {
+        state.frameFloat = Number(btn.dataset.seekf);
+        syncVideosToFrame();
+        renderPitchFrame();
+      };
+    });
   }
 
   function statRowHtml(label, hv, av, fmt = (x) => x, invertBetter = false) {
@@ -2374,6 +2487,146 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
 
   $("clipSelect").onchange = (e) => loadBundleById(e.target.value);
 
+  // Desktop Toolbar & 1-Click Auto-Extract Actions
+  $("btnPickNativeVideo").onclick = async () => {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_video_file) {
+      const picked = await window.pywebview.api.pick_video_file();
+      if (picked) {
+        $("autoVideoPath").value = picked;
+        if (!$("autoTitle").value.trim()) {
+          const base = picked.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+          $("autoTitle").value = base;
+        }
+        return;
+      }
+    }
+    $("fileCam1").click();
+  };
+
+  $("btnRunAutoExtract").onclick = async () => {
+    if (IS_STATIC) return;
+    const vpath = $("autoVideoPath").value.trim();
+    if (!vpath && !state.sessionId) {
+      $("autoJobBox").style.display = "block";
+      $("autoStageText").textContent = "Please browse/enter a local .mp4 path or select Camera 1 file below.";
+      return;
+    }
+    $("btnRunAutoExtract").disabled = true;
+    $("autoJobBox").style.display = "block";
+    $("autoStageText").textContent = "Launching OpenVINO GPU Auto-Extractor...";
+    const resp = await fetch("/api/jobs/auto-extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        video_path: vpath || null,
+        session_id: state.sessionId,
+        title: $("autoTitle").value.trim(),
+        home_name: $("autoHomeName").value.trim(),
+        away_name: $("autoAwayName").value.trim(),
+        sample_fps: Number($("autoSampleFps").value),
+        start_s: Number($("upStart").value || 0),
+        end_s: $("upEnd").value || "",
+        home_attacks: $("upHomeAttacks").value,
+      }),
+    });
+    const { job_id, error } = await resp.json();
+    if (!resp.ok || error) {
+      $("autoStageText").textContent = `Error: ${error || "Failed"}`;
+      $("btnRunAutoExtract").disabled = false;
+      return;
+    }
+    const poll = setInterval(async () => {
+      const jr = await fetch(`/api/jobs/${job_id}`);
+      const job = await jr.json();
+      $("autoStageText").textContent = job.stage || job.status;
+      $("autoPctText").textContent = `${job.pct || 0}%`;
+      $("autoProgressFill").style.width = `${job.pct || 0}%`;
+      if (job.status === "completed") {
+        clearInterval(poll);
+        $("btnRunAutoExtract").disabled = false;
+        await loadClipsList(job.result_clip);
+        switchTab("tabOverview");
+      } else if (job.status === "failed") {
+        clearInterval(poll);
+        $("autoStageText").textContent = `Failed: ${job.error}`;
+        $("btnRunAutoExtract").disabled = false;
+      }
+    }, 1000);
+  };
+
+  $("btnExportMp4").onclick = async () => {
+    if (IS_STATIC || !state.bundle) return;
+    const btn = $("btnExportMp4");
+    btn.disabled = true;
+    btn.textContent = "Encoding MP4...";
+    const resp = await fetch("/api/jobs/export-mp4", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clip_id: state.bundle.id,
+        control: state.layers.space,
+        lines: state.layers.lines,
+        shape: state.layers.shape,
+      }),
+    });
+    const { job_id } = await resp.json();
+    if (!job_id) { btn.disabled = false; btn.textContent = "Export MP4"; return; }
+    const poll = setInterval(async () => {
+      const job = await (await fetch(`/api/jobs/${job_id}`)).json();
+      btn.textContent = `MP4 ${job.pct || 0}%`;
+      if (job.status === "completed") {
+        clearInterval(poll);
+        btn.disabled = false;
+        btn.textContent = "✓ MP4 Saved";
+        await fetch("/api/desktop/reveal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: job.output_path }),
+        });
+        setTimeout(() => { btn.textContent = "Export MP4"; }, 2500);
+      } else if (job.status === "failed") {
+        clearInterval(poll);
+        btn.disabled = false;
+        btn.textContent = "Export Failed";
+      }
+    }, 900);
+  };
+
+  $("btnExportHtml").onclick = async () => {
+    if (IS_STATIC || !state.bundle) return;
+    const resp = await fetch("/api/desktop/export-report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clip_id: state.bundle.id }),
+    });
+    const data = await resp.json();
+    if (resp.ok && data.output_path) {
+      await fetch("/api/desktop/reveal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: data.output_path }),
+      });
+    }
+  };
+
+  $("btnNativePygame").onclick = async () => {
+    if (IS_STATIC || !state.bundle) return;
+    await fetch("/api/desktop/open-pygame", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clip_id: state.bundle.id }),
+    });
+  };
+
+  $("btnRevealFolder").onclick = async () => {
+    if (IS_STATIC) return;
+    await fetch("/api/desktop/reveal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+  };
+
   async function loadBundleById(cid) {
     if (!cid) return;
     if (IS_STATIC) {
@@ -2390,6 +2643,9 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
     const sel = $("clipSelect");
     if (IS_STATIC) {
       $("staticUploadNotice").style.display = "block";
+      for (const id of ["btnExportMp4", "btnExportHtml", "btnNativePygame", "btnRevealFolder"]) {
+        if ($(id)) $(id).style.display = "none";
+      }
       sel.innerHTML = EMBEDDED.order.map((cid) => {
         const b = EMBEDDED.bundles[cid];
         return `<option value="${cid}">${b.title} (${b.analytics.meta.camera.confidence_tier})</option>`;
@@ -2413,9 +2669,9 @@ table.data-table tbody tr.selected { background: rgba(16, 185, 129, 0.14); }
     state.clips = data.clips || [];
     sel.innerHTML = state.clips.map((c) => {
       const tag = c.camera_mode === "dual_camera" ? "2-Cam Pro" : (c.camera_mode === "single_camera" ? "1-Cam" : "Full-Pitch");
-      return `<option value="${c.id}">${c.title} · ${tag} (${c.duration_s}s)</option>`;
+      return `<option value="${c.id}">${c.title} · ${tag} (${fmtClock(c.duration_s, c.duration_s)})</option>`;
     }).join("");
-    const target = preferId || (state.clips.find((c) => c.camera_mode === "dual_camera")?.id) || (state.clips[0]?.id);
+    const target = preferId || (state.clips.find((c) => c.duration_s >= 300)?.id) || (state.clips.find((c) => c.camera_mode === "dual_camera")?.id) || (state.clips[0]?.id);
     if (target) {
       sel.value = target;
       await loadBundleById(target);
