@@ -15,25 +15,25 @@ def generate_icon(ico_path: Path) -> None:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    # Rounded dark emerald stadium tile
-    d.rounded_rectangle([8, 8, 248, 248], radius=54, fill=(13, 28, 22, 255), outline=(16, 185, 129, 255), width=8)
-    d.rounded_rectangle([26, 44, 230, 212], radius=14, fill=(18, 56, 38, 255), outline=(226, 245, 235, 220), width=5)
+    # Rounded SofaScore dark slate stadium tile (#171C1F + #46C252 + #7A84FF)
+    d.rounded_rectangle([8, 8, 248, 248], radius=54, fill=(23, 28, 31, 255), outline=(70, 194, 82, 255), width=8)
+    d.rounded_rectangle([26, 44, 230, 212], radius=14, fill=(32, 59, 39, 255), outline=(235, 242, 245, 220), width=5)
 
     # Halfway line & centre circle
-    d.line([(128, 44), (128, 212)], fill=(226, 245, 235, 210), width=5)
-    d.ellipse([90, 90, 166, 166], outline=(226, 245, 235, 220), width=5)
+    d.line([(128, 44), (128, 212)], fill=(235, 242, 245, 210), width=5)
+    d.ellipse([90, 90, 166, 166], outline=(235, 242, 245, 220), width=5)
     d.ellipse([122, 122, 134, 134], fill=(255, 255, 255, 255))
 
     # Penalty boxes
-    d.rectangle([26, 84, 62, 172], outline=(226, 245, 235, 200), width=4)
-    d.rectangle([194, 84, 230, 172], outline=(226, 245, 235, 200), width=4)
+    d.rectangle([26, 84, 62, 172], outline=(235, 242, 245, 200), width=4)
+    d.rectangle([194, 84, 230, 172], outline=(235, 242, 245, 200), width=4)
 
-    # Tactical passing network lines + glowing player nodes
-    d.line([(72, 152), (128, 108), (186, 124)], fill=(56, 189, 248, 235), width=6)
+    # Tactical passing network lines + SofaScore home/away glowing player nodes
+    d.line([(72, 152), (128, 108), (186, 124)], fill=(122, 132, 255, 235), width=6)
     for cx, cy, col in [
-        (72, 152, (230, 57, 70, 255)),
-        (128, 108, (16, 185, 129, 255)),
-        (186, 124, (59, 130, 246, 255)),
+        (72, 152, (70, 194, 82, 255)),
+        (128, 108, (250, 204, 21, 255)),
+        (186, 124, (122, 132, 255, 255)),
     ]:
         d.ellipse([cx - 13, cy - 13, cx + 13, cy + 13], fill=col, outline=(255, 255, 255, 255), width=3)
 

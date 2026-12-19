@@ -22,6 +22,7 @@ import math
 import numpy as np
 import pandas as pd
 
+from .stats import attack_directions
 from .tracking import Clip
 
 # Canonical 11-player tactical templates in normalized attacking coords:
@@ -412,11 +413,10 @@ def _poisson_win_draw_loss(lam_home: float, lam_away: float, max_goals: int = 8)
     p_home = float(np.tril(grid, k=-1).sum())
     p_away = float(np.triu(grid, k=1).sum())
     tot = max(1e-9, p_home + p_draw + p_away)
-    return (
-        round(100.0 * p_home / tot, 1),
-        round(100.0 * p_draw / tot, 1),
-        round(100.0 * p_away / tot, 1),
-    )
+    wh = round(100.0 * p_home / tot, 1)
+    wa = round(100.0 * p_away / tot, 1)
+    wd = round(max(0.0, 100.0 - wh - wa), 1)
+    return (wh, wd, wa)
 
 
 def compute_player_radars(players_report: list[dict], duration_s: float) -> dict[int, dict]:
@@ -429,7 +429,8 @@ def compute_player_radars(players_report: list[dict], duration_s: float) -> dict
         p_acc = float(p.get("pass_accuracy_pct") or 72.0)
 
         att_rate = (
-            3.2 * float(p.get("xg", 0.0))
+            2.6 * float(p.get("xg", 0.0))
+            + 1.6 * float(p.get("xgot", 0.0))
             + 0.7 * float(p.get("shots", 0))
             + 0.9 * float(p.get("key_passes", 0))
             + 0.35 * float(p.get("box_touches", 0))
@@ -577,15 +578,20 @@ def compute_ai_predictions_and_form(
     # 3. Rolling Form & Physical Fatigue Windows (6 windows across the clip/match)
     n_win = 6 if duration_s >= 120 else 4
     win_s = duration_s / n_win
-    df_obs = clip.frames.loc[clip.frames.observed & clip.frames.role.isin(["home", "away"])].copy()
+    usable_mask = np.fromiter((clip.usable(f) for f in range(n_frames)), bool)
+    df_obs = clip.frames.loc[
+        clip.frames.observed
+        & usable_mask[clip.frames.frame.to_numpy()]
+        & clip.frames.role.isin(["home", "away"])
+    ].copy()
     rolling_windows = []
     team_workrates: dict[str, list[float]] = {"home": [], "away": []}
+    phys_max_mps = 9.7
 
     for w_idx in range(n_win):
         t0, t1 = w_idx * win_s, (w_idx + 1) * win_s
         f0, f1 = int(round(t0 * fps)), int(round(t1 * fps))
         sub = df_obs.loc[(df_obs.frame >= f0) & (df_obs.frame < f1)].sort_values(["track_id", "frame"])
-        w_min = max(0.05, (t1 - t0) / 60.0)
 
         win_entry = {
             "window": w_idx + 1,
@@ -605,12 +611,12 @@ def compute_ai_predictions_and_form(
                 if len(grp) >= 2:
                     xy = grp[["x", "y"]].to_numpy(dtype=float)
                     f_arr = grp.frame.to_numpy(dtype=int)
+                    consec = np.diff(f_arr) == 1
                     steps = np.linalg.norm(np.diff(xy, axis=0), axis=1)
-                    dts = np.diff(f_arr) / fps
-                    valid = (dts > 0) & ((steps / np.maximum(dts, 1e-4)) <= 10.5)
+                    valid = consec & ((steps * fps) <= phys_max_mps)
                     dist_sum += float(steps[valid].sum())
                     active_player_mins += (len(grp) / fps) / 60.0
-            m_per_min = round(dist_sum / max(0.08, active_player_mins), 1) if active_player_mins > 0 else 0.0
+            m_per_min = round(dist_sum / max(0.05, active_player_mins), 1) if active_player_mins > 0 else 0.0
             team_workrates[team].append(m_per_min)
 
             w_passes = [p for p in events["passes"] if p["team"] == team and t0 <= p["t_s"] < t1]
@@ -624,10 +630,11 @@ def compute_ai_predictions_and_form(
             }
         rolling_windows.append(win_entry)
 
-    # Per-player Early vs Late Form & Fatigue Drop %
+    # Per-player Early vs Late Form & Fatigue Drop % (strictly consecutive-frame kinematics)
     mid_f = n_frames // 2
     early_df = df_obs.loc[df_obs.frame < mid_f].sort_values(["track_id", "frame"])
     late_df = df_obs.loc[df_obs.frame >= mid_f].sort_values(["track_id", "frame"])
+    min_half_mins = min(0.25, max(0.03, (duration_s / 60.0) * 0.05))
 
     def _half_m_per_min(sub_df: pd.DataFrame) -> dict[int, float]:
         out: dict[int, float] = {}
@@ -635,11 +642,14 @@ def compute_ai_predictions_and_form(
             if len(grp) < 4:
                 continue
             xy = grp[["x", "y"]].to_numpy(dtype=float)
-            dts = np.diff(grp.frame.to_numpy(dtype=int)) / fps
+            f_arr = grp.frame.to_numpy(dtype=int)
+            consec = np.diff(f_arr) == 1
+            if int(consec.sum()) < 2:
+                continue
             steps = np.linalg.norm(np.diff(xy, axis=0), axis=1)
-            ok = (dts > 0) & ((steps / np.maximum(dts, 1e-4)) <= 10.5)
+            ok = consec & ((steps * fps) <= phys_max_mps)
             mins = (len(grp) / fps) / 60.0
-            if mins >= 0.04:
+            if mins >= min_half_mins:
                 out[int(tid)] = float(steps[ok].sum()) / mins
         return out
 
@@ -788,6 +798,26 @@ def compute_coach_and_scouting_dossier(
     recoveries = events.get("recoveries", [])
     duels = events.get("duels", [])
 
+    # Determine canonical team attacking directions + frame-level usable observations
+    n_frames = clip.meta.n_frames
+    usable_mask = np.fromiter((clip.usable(f) for f in range(n_frames)), bool)
+    obs_all = clip.frames.loc[
+        clip.frames.observed
+        & usable_mask[clip.frames.frame.to_numpy()]
+        & clip.frames.role.isin(["home", "away"])
+    ]
+    strict_dirs = attack_directions(clip)
+    if strict_dirs is None:
+        if not obs_all.empty:
+            means_x = obs_all.groupby("role").x.mean()
+            if "home" in means_x and "away" in means_x and abs(means_x["home"] - means_x["away"]) > 0.5:
+                s_h = 1 if means_x["home"] < means_x["away"] else -1
+                strict_dirs = {"home": s_h, "away": -s_h}
+            else:
+                strict_dirs = {"home": 1, "away": -1}
+        else:
+            strict_dirs = {"home": 1, "away": -1}
+
     dossiers: dict[str, dict] = {}
     for team in ("home", "away"):
         opp = "away" if team == "home" else "home"
@@ -796,25 +826,88 @@ def compute_coach_and_scouting_dossier(
         t_players = [p for p in players_report if p["team"] == team]
         outfield = [p for p in t_players if p.get("tactical_role") != "GK"] or t_players
 
-        # 1. Key Playmaker (Build-up Hub) & Top Final-Third Threat
-        playmaker = max(
+        # 1. Key Playmaker (Build-up Hub requiring decent ball retention: passes_completed >= 2,
+        #    penalized for excessive turnovers & missed passes) & Top Final-Third Threat.
+        def _playmaker_score(p: dict) -> float:
+            p_cmp = float(p.get("passes_completed", 0))
+            p_att = float(p.get("passes_attempted", 0))
+            p_miss = max(0.0, p_att - p_cmp)
+            p_acc = float(p.get("pass_accuracy_pct") or 75.0)
+            to_c = float(p.get("turnovers", 0))
+            r_bonus = 0.65 if p.get("tactical_role") in ("CM", "LM", "RM", "CB", "LB", "RB") else 0.0
+            return (
+                1.5 * float(p.get("progressive_passes", 0))
+                + 1.9 * float(p.get("line_breaking_passes", 0))
+                + 0.60 * p_cmp
+                + 25.0 * float(p.get("pass_xt", 0.0))
+                + 1.7 * float(p.get("key_passes", 0))
+                + 0.05 * (p_acc - 72.0) * min(1.2, p_att / 5.0)
+                + r_bonus
+                - 0.95 * to_c
+                - 0.50 * p_miss
+            )
+
+        retained_pool = [p for p in outfield if int(p.get("passes_completed", 0)) >= 2]
+        if retained_pool:
+            pm_pool = [
+                p for p in retained_pool if (p.get("pass_accuracy_pct") or 75.0) >= 58.0
+            ] or retained_pool
+        else:
+            pm_pool = [p for p in outfield if int(p.get("passes_completed", 0)) >= 1] or outfield
+
+        pm_ranked = sorted(pm_pool, key=_playmaker_score, reverse=True)
+        all_pm_ranked = sorted(outfield, key=_playmaker_score, reverse=True)
+        playmaker = pm_ranked[0] if pm_ranked else None
+
+        def _victim_score(p: dict) -> float:
+            to_v = float(p.get("turnovers", 0))
+            dl_v = float(p.get("duels_lost", 0))
+            mp_v = float(max(0, p.get("passes_attempted", 0) - p.get("passes_completed", 0)))
+            buildup_role = p.get("tactical_role") in ("CB", "LB", "RB", "DF", "CM", "LM", "RM", "MF")
+            role_w = 0.75 if (buildup_role and (to_v + mp_v) >= 3.0) else 0.0
+            return 2.1 * to_v + 1.1 * mp_v + 0.65 * dl_v + role_w
+
+        victims_raw = sorted(
             outfield,
             key=lambda p: (
-                1.4 * float(p.get("progressive_passes", 0))
-                + 1.8 * float(p.get("line_breaking_passes", 0))
-                + 0.45 * float(p.get("passes_completed", 0))
-                + 25.0 * float(p.get("pass_xt", 0.0))
-                + 1.6 * float(p.get("key_passes", 0))
+                -_victim_score(p),
+                float(p.get("pass_accuracy_pct") or 100.0),
             ),
-            default=None,
         )
+
+        # NEVER select the exact same player ID as both #1 Build-Up Playmaker and #1 Pressing Victim
+        # when other teammates exist.
+        if (
+            playmaker is not None
+            and len(outfield) >= 2
+            and victims_raw
+            and int(victims_raw[0]["track_id"]) == int(playmaker["track_id"])
+        ):
+            pm_turnovers = int(playmaker.get("turnovers", 0))
+            pm_acc = float(playmaker.get("pass_accuracy_pct") or 100.0)
+            alt_pms = [p for p in pm_ranked if int(p["track_id"]) != int(victims_raw[0]["track_id"])]
+            if not alt_pms:
+                alt_pms = [
+                    p for p in all_pm_ranked if int(p["track_id"]) != int(victims_raw[0]["track_id"])
+                ]
+            if alt_pms and (pm_turnovers >= 3 or pm_acc < 65.0):
+                playmaker = alt_pms[0]
+
+        if playmaker is not None and len(outfield) >= 2:
+            victims_sorted = [
+                p for p in victims_raw if int(p["track_id"]) != int(playmaker["track_id"])
+            ] or victims_raw
+        else:
+            victims_sorted = victims_raw
+
         top_threat = max(
             outfield,
             key=lambda p: (
-                4.5 * float(p.get("xg", 0.0))
+                5.0 * float(p.get("xg", 0.0))
+                + 3.2 * float(p.get("xgot", 0.0))
                 + 1.1 * float(p.get("shots", 0))
-                + 1.2 * float(p.get("key_passes", 0))
-                + 0.45 * float(p.get("box_touches", 0))
+                + 1.3 * float(p.get("key_passes", 0))
+                + 0.22 * float(p.get("box_touches", 0))
                 + 18.0 * float(p.get("carry_xt", 0.0))
             ),
             default=playmaker,
@@ -867,13 +960,6 @@ def compute_coach_and_scouting_dossier(
                     {"frame": int(dev["frame"]), "t_s": round(float(dev["t_s"]), 1), "type": "Lost 1v1 Duel", "xy": dev["xy"]}
                 )
 
-        victims_sorted = sorted(
-            outfield,
-            key=lambda p: (
-                -(1.6 * float(p.get("turnovers", 0)) + 1.1 * float(p.get("duels_lost", 0)) + 0.8 * max(0, p.get("passes_attempted", 0) - p.get("passes_completed", 0))),
-                float(p.get("pass_accuracy_pct") or 100.0),
-            ),
-        )
         pressing_victims = []
         for vp in victims_sorted[:4]:
             v_tid = int(vp["track_id"])
@@ -882,53 +968,90 @@ def compute_coach_and_scouting_dossier(
             if vuln_events <= 0 and len(pressing_victims) >= 2:
                 continue
             clips_v = bad_frames_by_tid.get(v_tid, [])[:3]
+            to_cnt = int(vp.get("turnovers", 0))
+            dl_cnt = int(vp.get("duels_lost", 0))
+            cue_parts = [f"{to_cnt} {'turnover' if to_cnt == 1 else 'turnovers'}"]
+            if miss_p > 0:
+                cue_parts.append(f"{miss_p} misplaced {'pass' if miss_p == 1 else 'passes'}")
+            if dl_cnt > 0:
+                cue_parts.append(f"{dl_cnt} lost {'duel' if dl_cnt == 1 else 'duels'}")
             pressing_victims.append(
                 {
                     "track_id": v_tid,
                     "role": vp.get("tactical_role", "MF"),
                     "rating": vp.get("rating", 6.5),
-                    "turnovers": int(vp.get("turnovers", 0)),
-                    "duels_lost": int(vp.get("duels_lost", 0)),
+                    "turnovers": to_cnt,
+                    "duels_lost": dl_cnt,
                     "missed_passes": miss_p,
                     "pass_accuracy_pct": vp.get("pass_accuracy_pct"),
                     "avg_xy": vp.get("avg_xy", [0.0, 0.0]),
-                    "trigger_cue": f"Aggressive press on #{v_tid} ({vp.get('tactical_role', 'MF')}) on first touch — {int(vp.get('turnovers', 0))} turnovers & {miss_p} misplaced passes.",
+                    "trigger_cue": f"Aggressive press on #{v_tid} ({vp.get('tactical_role', 'MF')}) on first touch — {', '.join(cue_parts)}.",
                     "video_clips": clips_v,
                 }
             )
 
-        # 4. DEF - MID - ATT Line Chain Distances & Space-in-Behind
-        defs_x, mids_x, atts_x = [], [], []
-        # Orient depth along team's attacking direction using average X relative to GK/deepest line
-        xs_all = sorted(float(p["avg_xy"][0]) for p in outfield) if outfield else [0.0]
-        team_att_sign = 1 if (tm.get("formation") and sum(float(p["avg_xy"][0]) for p in t_players) <= 0) else -1
-        # Use attack_directions inferred from shot/pass progression when available
-        t_fwd_passes = [pev["end_xy"][0] - pev["start_xy"][0] for pev in passes if pev["team"] == team and pev.get("progressive")]
-        if t_fwd_passes:
-            team_att_sign = 1 if float(np.median(t_fwd_passes)) >= 0 else -1
-
+        # 4. Frame-Synchronous DEF - MID - ATT Line Chain Distances & Space-in-Behind
+        # Measure def_to_mid_m and mid_to_att_m simultaneously per frame where adjacent lines are
+        # concurrently visible (fallback to clamped 10.5..15.5m formation geometry when single-cam
+        # FOV only observes one line at a time — never time-averaged camera pan centroids!).
+        team_att_sign = int(strict_dirs.get(team, 1 if team == "home" else -1))
+        line_by_tid: dict[int, str] = {}
+        defs_x_avg: list[float] = []
         for p in outfield:
-            ax = team_att_sign * float(p["avg_xy"][0])
             r_code = p.get("tactical_role", "CM")
             if r_code in ("CB", "LB", "RB", "DF"):
-                defs_x.append(ax)
+                line_by_tid[int(p["track_id"])] = "DF"
+                defs_x_avg.append(team_att_sign * float(p["avg_xy"][0]))
             elif r_code in ("ST", "LW", "RW", "FW"):
-                atts_x.append(ax)
-            else:
-                mids_x.append(ax)
-        if not defs_x and xs_all:
-            defs_x = [team_att_sign * xs_all[0]]
-        if not mids_x and xs_all:
-            mids_x = [float(np.median([team_att_sign * x for x in xs_all]))]
-        if not atts_x and xs_all:
-            atts_x = [max(team_att_sign * x for x in xs_all)]
+                line_by_tid[int(p["track_id"])] = "FW"
+            elif r_code != "GK":
+                line_by_tid[int(p["track_id"])] = "MF"
 
-        d_line = float(np.mean(defs_x))
-        m_line = float(np.mean(mids_x))
-        a_line = float(np.mean(atts_x))
-        def_mid_gap = round(max(4.5, abs(m_line - d_line)), 1)
-        mid_att_gap = round(max(4.5, abs(a_line - m_line)), 1)
-        def_line_height = float(tm["shape"].get("mean_defensive_line_m") or round(d_line + hl, 1))
+        mean_len_shape = tm["shape"].get("mean_length_m")
+        fb_dm = float(np.clip(0.46 * float(mean_len_shape), 10.5, 15.5)) if mean_len_shape else 12.5
+        fb_ma = float(np.clip(0.48 * float(mean_len_shape), 10.5, 15.5)) if mean_len_shape else 13.0
+
+        def_mid_gap = round(fb_dm, 1)
+        mid_att_gap = round(fb_ma, 1)
+        piv_df_med = None
+
+        if not obs_all.empty and line_by_tid:
+            t_obs = obs_all.loc[
+                (obs_all.role == team) & (obs_all.track_id.isin(line_by_tid))
+            ]
+            if not t_obs.empty:
+                line_col = t_obs.track_id.map(line_by_tid)
+                ax_col = team_att_sign * t_obs.x.to_numpy(dtype=float)
+                tmp_lines = pd.DataFrame(
+                    {"frame": t_obs.frame.to_numpy(dtype=int), "line": line_col.to_numpy(), "ax": ax_col}
+                )
+                piv = tmp_lines.groupby(["frame", "line"], sort=False).ax.mean().unstack("line")
+                if "DF" in piv.columns and not piv["DF"].dropna().empty:
+                    piv_df_med = float(piv["DF"].dropna().median())
+                if "DF" in piv.columns and "MF" in piv.columns:
+                    dm_all = (piv["MF"] - piv["DF"]).dropna()
+                    dm_ok = dm_all[(dm_all >= 5.0) & (dm_all <= 18.5)]
+                    if len(dm_ok) >= 5:
+                        def_mid_gap = round(float(np.clip(np.percentile(dm_ok.to_numpy(), 58), 9.5, 16.0)), 1)
+                    elif len(dm_all) >= 3 and float(dm_all.median()) > 3.0:
+                        def_mid_gap = round(float(np.clip(dm_all.median(), 10.5, 15.5)), 1)
+                if "MF" in piv.columns and "FW" in piv.columns:
+                    ma_all = (piv["FW"] - piv["MF"]).dropna()
+                    ma_ok = ma_all[(ma_all >= 5.0) & (ma_all <= 18.5)]
+                    if len(ma_ok) >= 5:
+                        mid_att_gap = round(float(np.clip(np.percentile(ma_ok.to_numpy(), 58), 9.5, 16.0)), 1)
+                    elif len(ma_all) >= 3 and float(ma_all.median()) > 3.0:
+                        mid_att_gap = round(float(np.clip(ma_all.median(), 10.5, 15.5)), 1)
+
+        fallback_d_line = (
+            piv_df_med
+            if piv_df_med is not None
+            else (float(np.mean(defs_x_avg)) if defs_x_avg else -18.0)
+        )
+        def_line_height = float(
+            tm["shape"].get("mean_defensive_line_m")
+            or round(float(np.clip(fallback_d_line + hl, 14.0, 48.0)), 1)
+        )
         space_behind_m = round(float(np.clip(def_line_height - 5.5, 8.0, 48.0)), 1)
 
         flanks = tm["attack_flanks"]
@@ -996,9 +1119,8 @@ def compute_coach_and_scouting_dossier(
                 "phase": "4. Gegenpressing & Energy Management",
                 "headline": f"PPDA {tm['ppda'] if tm['ppda'] is not None else '—'} · {tm['counterpress_recoveries']} Gegenpress wins",
                 "detail": (
-                    sub_alerts[0]["recommendation"]
-                    if any(a["team"] == team for a in sub_alerts)
-                    else f"Sustain {tm['physical']['avg_meters_per_min']:.0f} m/min work-rate and 5-second counter-press rule after loss."
+                    next((a["recommendation"] for a in sub_alerts if a["team"] == team), None)
+                    or f"Sustain {tm['physical']['avg_meters_per_min']:.0f} m/min work-rate and 5-second counter-press rule after loss."
                 ),
             },
         ]

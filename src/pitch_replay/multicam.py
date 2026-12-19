@@ -589,6 +589,12 @@ def fuse_clips(
 
     frames_df = pd.DataFrame(rows, columns=list(FRAME_COLUMNS))
     frames_df = _stitch_handover_tracks(frames_df, fps)
+    try:
+        from .extract.long_match import consolidate_squad_tracks
+
+        frames_df = consolidate_squad_tracks(frames_df, fps)
+    except Exception:
+        pass
 
     view_df = (
         pd.DataFrame(view_rows, columns=["frame", "polygon"]).astype({"frame": "int32"})

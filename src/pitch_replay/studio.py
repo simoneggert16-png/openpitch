@@ -63,8 +63,103 @@ def _load_coach_notes(folder: Path | None) -> list[dict]:
     return []
 
 
+_ROLE_SHIRT_POOLS: dict[str, list[int]] = {
+    "GK": [1, 12, 13, 22, 23],
+    "RB": [2, 12, 22, 15, 14],
+    "LB": [3, 13, 23, 15, 16],
+    "CB": [4, 5, 15, 6, 16, 2, 3],
+    "DF": [4, 5, 2, 3, 15, 12, 13, 22, 23],
+    "CM": [6, 8, 10, 7, 11, 14, 16, 18],
+    "LM": [11, 7, 6, 8, 10, 14, 16, 18],
+    "RM": [7, 11, 8, 6, 10, 14, 16, 18],
+    "MF": [6, 8, 10, 7, 11, 14, 16, 18],
+    "ST": [9, 7, 11, 17, 19, 20, 21],
+    "LW": [11, 7, 9, 17, 19, 20, 21],
+    "RW": [7, 11, 9, 17, 19, 20, 21],
+    "FW": [9, 7, 11, 17, 19, 20, 21],
+}
+_FALLBACK_SHIRTS: list[int] = list(range(1, 24)) + list(range(24, 99))
+
+
+def _assign_squad_shirt_numbers(analytics: dict, custom_players: dict) -> None:
+    """Assign deterministic realistic 1..23 football shirt numbers per team when no custom roster number is set."""
+    all_players = analytics.get("players", [])
+    for team in ("home", "away"):
+        squad = sorted(
+            [p for p in all_players if p.get("team") == team],
+            key=lambda item: (-int(item.get("observed_frames", 0)), int(item["track_id"])),
+        )
+        used_numbers: set[str] = set()
+        explicit_num: dict[int, str] = {}
+
+        for p in squad:
+            tid = int(p["track_id"])
+            ov_p = custom_players.get(str(tid)) or {}
+            if ov_p.get("position"):
+                p["tactical_role"] = str(ov_p["position"]).strip()
+            raw_num = str(ov_p.get("number") or "").strip()
+            raw_name = str(ov_p.get("name") or "").strip()
+            is_echoed_tracker_id = (
+                raw_num == str(tid)
+                and tid > 23
+                and (not raw_name or raw_name == f"Player #{tid}")
+            )
+            if raw_num and not is_echoed_tracker_id:
+                explicit_num[tid] = raw_num
+                used_numbers.add(raw_num)
+
+        for p in squad:
+            tid = int(p["track_id"])
+            ov_p = custom_players.get(str(tid)) or {}
+            role = str(p.get("tactical_role") or "MF").upper()
+            if tid in explicit_num:
+                shirt = explicit_num[tid]
+            else:
+                pool = _ROLE_SHIRT_POOLS.get(role, _ROLE_SHIRT_POOLS["MF"]) + _FALLBACK_SHIRTS
+                shirt = str(next((n for n in pool if str(n) not in used_numbers), tid))
+                used_numbers.add(shirt)
+            p["shirt_number"] = shirt
+
+            raw_name = str(ov_p.get("name") or "").strip()
+            if raw_name and not re.fullmatch(r"Player #\d+", raw_name):
+                p["display_name"] = raw_name
+            else:
+                p["display_name"] = f"{role} #{shirt}"
+
+    tid_to_shirt = {int(p["track_id"]): p["shirt_number"] for p in all_players}
+
+    def _remap_shirt_refs(text: str) -> str:
+        return re.sub(
+            r"#(\d+)\b",
+            lambda m: f"#{tid_to_shirt.get(int(m.group(1)), m.group(1))}",
+            text,
+        )
+
+    ai_block = analytics.get("ai") or {}
+    for alert in ai_block.get("substitution_alerts") or []:
+        if isinstance(alert.get("recommendation"), str):
+            alert["recommendation"] = _remap_shirt_refs(alert["recommendation"])
+
+    scouting = ai_block.get("scouting") or {}
+    for side in ("home", "away"):
+        dos = scouting.get(side)
+        if not isinstance(dos, dict):
+            continue
+        for vic in dos.get("pressing_victims") or []:
+            if isinstance(vic.get("trigger_cue"), str):
+                vic["trigger_cue"] = _remap_shirt_refs(vic["trigger_cue"])
+        for plan_key in ("matchplan_against", "self_improvement_plan"):
+            for step in dos.get(plan_key) or []:
+                for fld in ("headline", "detail"):
+                    if isinstance(step.get(fld), str):
+                        step[fld] = _remap_shirt_refs(step[fld])
+        for item in dos.get("tactical_playlist") or []:
+            if isinstance(item.get("label"), str):
+                item["label"] = _remap_shirt_refs(item["label"])
+
+
 def _load_homography_bundle(folder: Path | None, n_frames: int) -> dict | None:
-    """Load per-frame pitch->image 3x3 matrices `H_p2i` for live browser `<video>` AI overlay."""
+    """Load per-frame pitch->image 3x3 matrices `H_p2i` and optional 3D PTZ parameters."""
     if folder is None:
         return None
     p = Path(folder) / "homographies.npz"
@@ -88,7 +183,19 @@ def _load_homography_bundle(folder: Path | None, n_frames: int) -> dict | None:
             p2i_list.append([round(float(x), 5) for x in inv.ravel()])
         while len(p2i_list) < n_frames:
             p2i_list.append(None)
-        return {"width_px": w_px, "height_px": h_px, "H_p2i": p2i_list}
+        bundle_out: dict[str, object] = {
+            "width_px": w_px,
+            "height_px": h_px,
+            "H_p2i": p2i_list,
+        }
+        files = set(getattr(npz, "files", ()))
+        if "ptz_params" in files and "cam_pos" in files:
+            bundle_out["cam_pos"] = [round(float(x), 3) for x in npz["cam_pos"]]
+            bundle_out["ptz"] = [
+                [round(float(v), 5) for v in row]
+                for row in npz["ptz_params"][:n_frames]
+            ]
+        return bundle_out
     except Exception:
         return None
 
@@ -112,12 +219,7 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
     analytics["teams"]["home"]["colour"] = home_col
     analytics["teams"]["away"]["colour"] = away_col
     custom_players = roster.get("players") or {}
-    for p in analytics.get("players", []):
-        ov_p = custom_players.get(str(p["track_id"])) or {}
-        p["display_name"] = ov_p.get("name") or f"Player #{p['track_id']}"
-        p["shirt_number"] = ov_p.get("number") or str(p["track_id"])
-        if ov_p.get("position"):
-            p["tactical_role"] = ov_p["position"]
+    _assign_squad_shirt_numbers(analytics, custom_players)
 
     # Precompute smoothed km/h lookup per (frame, track_id) capped to physiological 34.9 km/h.
     sm = smoothed_speed(clip, max_speed=9.7)

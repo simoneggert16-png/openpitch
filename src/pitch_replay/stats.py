@@ -25,7 +25,7 @@ def track_kinematics(clip: Clip, max_speed: float = 12.0) -> pd.DataFrame:
     groups = df.groupby("track_id", sort=False)
     dx, dy = groups.x.diff(), groups.y.diff()
     distance = np.hypot(dx, dy)
-    usable = df.frame.map(clip.usable)
+    usable = clip._usable[df.frame.to_numpy()]
     eligible = df.observed & usable
     previous_eligible = eligible.groupby(df.track_id).shift(fill_value=False)
     valid = groups.frame.diff().eq(1) & eligible & previous_eligible
@@ -154,8 +154,9 @@ def summary(clip: Clip) -> dict:
     kinetics = track_kinematics(clip)
     observed = _usable_rows(clip).groupby("track_id").size()
     roles = clip.frames.drop_duplicates("track_id").set_index("track_id").role
-    smooth = smoothed_speed(clip).groupby("track_id").speed_mps.max()
-    sprint_counts = sprints(clip).groupby("track_id").size()
+    smooth_df = smoothed_speed(clip)
+    smooth = smooth_df.groupby("track_id").speed_mps.max()
+    sprint_counts = _sprints_from_speed(clip, smooth_df, SPRINT_THRESHOLD_MPS, 1.0).groupby("track_id").size()
     tracks = {}
     for track, group in kinetics.groupby("track_id", sort=True):
         speeds = group.speed_mps.dropna()
@@ -273,20 +274,9 @@ def smoothed_speed(
     return pd.concat(parts).sort_values(["frame", "track_id"]).reset_index(drop=True)
 
 
-def sprints(
-    clip: Clip, threshold_mps: float | None = None, min_duration_s: float = 1.0
+def _sprints_from_speed(
+    clip: Clip, data: pd.DataFrame, threshold_mps: float, min_duration_s: float
 ) -> pd.DataFrame:
-    """Merge unknown gaps; only measured speeds count toward sprint duration."""
-    if threshold_mps is None:
-        threshold_mps = SPRINT_THRESHOLD_MPS
-    if (
-        not math.isfinite(threshold_mps)
-        or threshold_mps <= 0
-        or not math.isfinite(min_duration_s)
-        or min_duration_s <= 0
-    ):
-        raise ValueError("sprint threshold and duration must be positive")
-    data = smoothed_speed(clip)
     rows = []
     for track, group in data.groupby("track_id", sort=False):
         group = group.sort_values("frame")
@@ -307,15 +297,47 @@ def sprints(
     )
 
 
+def sprints(
+    clip: Clip, threshold_mps: float | None = None, min_duration_s: float = 1.0
+) -> pd.DataFrame:
+    """Merge unknown gaps; only measured speeds count toward sprint duration."""
+    if threshold_mps is None:
+        threshold_mps = SPRINT_THRESHOLD_MPS
+    if (
+        not math.isfinite(threshold_mps)
+        or threshold_mps <= 0
+        or not math.isfinite(min_duration_s)
+        or min_duration_s <= 0
+    ):
+        raise ValueError("sprint threshold and duration must be positive")
+    return _sprints_from_speed(clip, smoothed_speed(clip), threshold_mps, min_duration_s)
+
+
 def _position_points(clip):
     """Index immutable Clip rows once, avoiding pandas work in the frame loop."""
     if not hasattr(clip, "_position_points"):
         df = _usable_rows(clip)
-        df = df.loc[df.role.isin(["home", "away"])]
-        clip._position_points = {
-            (int(f), str(role)): g[["x", "y"]].to_numpy(dtype=np.float32)
-            for (f, role), g in df.groupby(["frame", "role"], sort=False)
-        }
+        roles_arr = df.role.to_numpy()
+        is_home = roles_arr == "home"
+        is_away = roles_arr == "away"
+        mask = is_home | is_away
+        if not mask.any():
+            clip._position_points = {}
+        else:
+            frames = df.frame.to_numpy(dtype=np.int64)[mask]
+            away_bit = is_away[mask].astype(np.int64)
+            xy = df[["x", "y"]].to_numpy(dtype=np.float32)[mask]
+            keys = frames * 2 + away_bit
+            order = np.argsort(keys, kind="mergesort")
+            sorted_keys = keys[order]
+            sorted_xy = xy[order]
+            uniq_keys, split_idx = np.unique(sorted_keys, return_index=True)
+            chunks = np.split(sorted_xy, split_idx[1:])
+            role_names = ("home", "away")
+            clip._position_points = {
+                (int(k // 2), role_names[int(k % 2)]): chunk
+                for k, chunk in zip(uniq_keys, chunks)
+            }
     return clip._position_points
 
 
@@ -402,7 +424,10 @@ def _inside(polygon, points):
     """Convex polygon inclusion, including its boundary, for arbitrary winding."""
     result_positive = np.ones(len(points), dtype=bool)
     result_negative = result_positive.copy()
-    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+    n = len(polygon)
+    for i in range(n):
+        a = polygon[i]
+        b = polygon[(i + 1) % n]
         cross = (b[0] - a[0]) * (points[:, 1] - a[1]) - (b[1] - a[1]) * (
             points[:, 0] - a[0]
         )

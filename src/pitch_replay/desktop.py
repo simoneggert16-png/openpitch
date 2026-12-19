@@ -94,7 +94,7 @@ def run_desktop_app(
             width=1500,
             height=940,
             min_size=(1060, 700),
-            background_color="#000000",
+            background_color="#0d1114",
             text_select=True,
         )
         bridge.attach_window(window)
