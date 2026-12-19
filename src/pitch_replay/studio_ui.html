@@ -2714,8 +2714,8 @@ svg.ico-lg { width: 18px; height: 18px; }
     return tf;
   }
 
-  // Exact right-handed 3D pinhole tripod PTZ -> H_p2i formula (identical to long_match.py ptz_homography)
-  function computeRigidPtzH2I(w, h, yawRad, tiltRad, focalPx, camPos) {
+  // Exact right-handed 3D pinhole tripod PTZ+Roll -> H_p2i formula (identical to long_match.py & sota_engine.py)
+  function computeRigidPtzH2I(w, h, yawRad, tiltRad, focalPx, camPos, rollRad = 0.0) {
     let fx = Math.sin(yawRad) * Math.cos(tiltRad);
     let fy = -Math.cos(yawRad) * Math.cos(tiltRad);
     let fz = -Math.sin(tiltRad);
@@ -2728,9 +2728,17 @@ svg.ico-lg { width: 18px; height: 18px; }
     rx /= rNorm; ry /= rNorm;
 
     // down = cross(right, fwd)
-    const dx = ry * fz - rz * fy;
-    const dy = rz * fx - rx * fz;
-    const dz = rx * fy - ry * fx;
+    let dx = ry * fz - rz * fy;
+    let dy = rz * fx - rx * fz;
+    let dz = rx * fy - ry * fx;
+
+    if (Math.abs(rollRad) > 1e-9) {
+      const cr = Math.cos(rollRad), sr = Math.sin(rollRad);
+      const nrx = cr * rx - sr * dx, nry = cr * ry - sr * dy, nrz = cr * rz - sr * dz;
+      const ndx = sr * rx + cr * dx, ndy = sr * ry + cr * dy, ndz = sr * rz + cr * dz;
+      rx = nrx; ry = nry; rz = nrz;
+      dx = ndx; dy = ndy; dz = ndz;
+    }
 
     const [cx, cy, cz] = camPos;
     const tx = -(rx * cx + ry * cy + rz * cz);
@@ -2754,7 +2762,7 @@ svg.ico-lg { width: 18px; height: 18px; }
     const hom = bundle && bundle.homography;
     if (!hom) return null;
 
-    // Prefer exact rigid 3D PTZ interpolation when ptz & cam_pos exist
+    // Prefer exact rigid 3D PTZ+Roll interpolation when ptz & cam_pos exist
     if (Array.isArray(hom.ptz) && hom.ptz.length > 0 && Array.isArray(hom.cam_pos) && hom.cam_pos.length === 3) {
       const nP = hom.ptz.length;
       const f0 = Math.min(nP - 1, Math.max(0, Math.floor(frameFloat)));
@@ -2769,7 +2777,10 @@ svg.ico-lg { width: 18px; height: 18px; }
         const c0 = p0.length > 3 ? p0[3] : 1.0;
         const c1 = p1 && p1.length > 3 ? p1[3] : c0;
         const conf = canLerp ? c0 + alpha * (c1 - c0) : c0;
-        const H = computeRigidPtzH2I(hom.width_px, hom.height_px, yaw, tilt, focal, hom.cam_pos);
+        const r0 = p0.length > 4 ? p0[4] : 0.0;
+        const r1 = p1 && p1.length > 4 ? p1[4] : r0;
+        const roll = canLerp ? r0 + alpha * (r1 - r0) : r0;
+        const H = computeRigidPtzH2I(hom.width_px, hom.height_px, yaw, tilt, focal, hom.cam_pos, roll);
         return { H, w: hom.width_px, h: hom.height_px, conf };
       }
     }
@@ -2851,13 +2862,20 @@ svg.ico-lg { width: 18px; height: 18px; }
 
     for (const r of rows0) {
       const [tid, roleCode, x0, y0, obs, spd] = r;
+      const hasUv0 = r.length >= 8 && r[6] != null && r[7] != null;
+      let u = hasUv0 ? r[6] : null;
+      let v = hasUv0 ? r[7] : null;
       if (roleCode === 3) {
         let bx = x0, by = y0;
         if (nextBall && alpha > 0 && Math.hypot(nextBall[2] - x0, nextBall[3] - y0) <= 19.0) {
           bx = x0 + alpha * (nextBall[2] - x0);
           by = y0 + alpha * (nextBall[3] - y0);
+          if (hasUv0 && nextBall.length >= 8 && nextBall[6] != null && Math.hypot(nextBall[6] - u, nextBall[7] - v) <= 140) {
+            u = u + alpha * (nextBall[6] - u);
+            v = v + alpha * (nextBall[7] - v);
+          }
         }
-        ball = { x: bx, y: by };
+        ball = { x: bx, y: by, u, v };
         continue;
       }
       if (!obs && roleCode !== 2) continue;
@@ -2866,10 +2884,17 @@ svg.ico-lg { width: 18px; height: 18px; }
       if (rNext && alpha > 0 && rNext[1] === roleCode && Math.hypot(rNext[2] - x0, rNext[3] - y0) <= 5.2) {
         x = x0 + alpha * (rNext[2] - x0);
         y = y0 + alpha * (rNext[3] - y0);
+        if (hasUv0 && rNext.length >= 8 && rNext[6] != null && Math.hypot(rNext[6] - u, rNext[7] - v) <= 120) {
+          u = u + alpha * (rNext[6] - u);
+          v = v + alpha * (rNext[7] - v);
+        }
       }
-      if (state.dragOverrides[tid]) [x, y] = state.dragOverrides[tid];
-      if (roleCode === 0 || roleCode === 1) players.push({ tid, roleCode, x, y, spd });
-      else if (roleCode === 2) refs.push({ tid, x, y });
+      if (state.dragOverrides[tid]) {
+        [x, y] = state.dragOverrides[tid];
+        u = null; v = null;
+      }
+      if (roleCode === 0 || roleCode === 1) players.push({ tid, roleCode, x, y, spd, u, v });
+      else if (roleCode === 2) refs.push({ tid, x, y, u, v });
     }
 
     const p0 = bundle.polygons[String(f0)] || null;
@@ -3103,10 +3128,18 @@ svg.ico-lg { width: 18px; height: 18px; }
       renderTelestratorShapes(ctx, (xm, ym) => projectPitchToVideoCanvas(Hpack, canvas, xm, ym), true);
     }
 
-    // 3. Observed Player Foot Rings (always shown smoothly even during fast low-conf pans)
+    // 3. Observed Player Foot Rings (pixel-anchored 0.0-px lock when u/v present, Hpack fallback otherwise)
     if (state.videoLayers.rings) {
+      const vp = videoViewportTransform(canvas, Hpack.w, Hpack.h);
+      const entityToCanvas = (obj) => {
+        if (obj.u != null && obj.v != null) {
+          return [vp.offX + obj.u * vp.scale, vp.offY + obj.v * vp.scale, vp.scale];
+        }
+        return projectPitchToVideoCanvas(Hpack, canvas, obj.x, obj.y);
+      };
+
       for (const r of ent.refs) {
-        const p = projectPitchToVideoCanvas(Hpack, canvas, r.x, r.y);
+        const p = entityToCanvas(r);
         if (!p) continue;
         ctx.save();
         ctx.strokeStyle = "#facc15";
@@ -3116,7 +3149,7 @@ svg.ico-lg { width: 18px; height: 18px; }
       }
 
       for (const pl of ent.players) {
-        const pr = projectPitchToVideoCanvas(Hpack, canvas, pl.x, pl.y);
+        const pr = entityToCanvas(pl);
         if (!pr) continue;
         const [ux, uy] = pr;
         if (ux < -30 || ux > canvas.width + 30 || uy < -30 || uy > canvas.height + 30) continue;
@@ -3149,7 +3182,7 @@ svg.ico-lg { width: 18px; height: 18px; }
       }
 
       if (ent.ball) {
-        const bp = projectPitchToVideoCanvas(Hpack, canvas, ent.ball.x, ent.ball.y);
+        const bp = entityToCanvas(ent.ball);
         if (bp) {
           ctx.save();
           ctx.strokeStyle = "#facc15";

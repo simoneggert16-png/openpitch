@@ -46,6 +46,7 @@ def ptz_homography(
     tilt_rad: float,
     focal_px: float,
     cam_pos: tuple[float, float, float] = (-1.5, 54.0, 14.5),
+    roll_rad: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return `(H_img_to_pitch, H_pitch_to_img)` for a 3D press-box tripod camera.
 
@@ -66,6 +67,10 @@ def ptz_homography(
     right = np.cross(world_up, fwd)  # +u points along +X when yaw=0
     right /= np.linalg.norm(right)
     down = np.cross(right, fwd)      # +v points downward (-Z)
+
+    if abs(roll_rad) > 1e-9:
+        cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+        right, down = cr * right - sr * down, sr * right + cr * down
 
     R = np.vstack([right, down, fwd])
     t = -R @ np.asarray(cam_pos, dtype=np.float64)

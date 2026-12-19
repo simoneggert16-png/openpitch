@@ -170,6 +170,17 @@ def _load_homography_bundle(folder: Path | None, n_frames: int) -> dict | None:
         H_i2p = npz["H_i2p"]
         w_px = int(npz["width_px"])
         h_px = int(npz["height_px"])
+        files = set(getattr(npz, "files", ()))
+        if "ptz_params" in files and "cam_pos" in files:
+            return {
+                "width_px": w_px,
+                "height_px": h_px,
+                "cam_pos": [round(float(x), 3) for x in npz["cam_pos"]],
+                "ptz": [
+                    [round(float(v), 5) for v in row]
+                    for row in npz["ptz_params"][:n_frames]
+                ],
+            }
         p2i_list: list[list[float] | None] = []
         limit = min(n_frames, len(H_i2p))
         for i in range(limit):
@@ -183,21 +194,35 @@ def _load_homography_bundle(folder: Path | None, n_frames: int) -> dict | None:
             p2i_list.append([round(float(x), 5) for x in inv.ravel()])
         while len(p2i_list) < n_frames:
             p2i_list.append(None)
-        bundle_out: dict[str, object] = {
+        return {
             "width_px": w_px,
             "height_px": h_px,
             "H_p2i": p2i_list,
         }
-        files = set(getattr(npz, "files", ()))
-        if "ptz_params" in files and "cam_pos" in files:
-            bundle_out["cam_pos"] = [round(float(x), 3) for x in npz["cam_pos"]]
-            bundle_out["ptz"] = [
-                [round(float(v), 5) for v in row]
-                for row in npz["ptz_params"][:n_frames]
-            ]
-        return bundle_out
     except Exception:
         return None
+
+
+def _load_pixel_anchors(folder: Path | None) -> dict[tuple[int, int], tuple[float, float]]:
+    """Load exact pixel-space foot/ball anchors `(frame, track_id) -> (u_px, v_px)` for 0-px video rings."""
+    if folder is None:
+        return {}
+    p = Path(folder) / "pixel_anchors.npz"
+    if not p.is_file():
+        return {}
+    try:
+        npz = np.load(p)
+        fr = npz["frame"]
+        tids = npz["track_id"]
+        us = npz["u_px"]
+        vs = npz["v_px"]
+        out: dict[tuple[int, int], tuple[float, float]] = {}
+        for f_i, tid_i, u_i, v_i in zip(fr, tids, us, vs):
+            if np.isfinite(u_i) and np.isfinite(v_i):
+                out[(int(f_i), int(tid_i))] = (round(float(u_i), 1), round(float(v_i), 1))
+        return out
+    except Exception:
+        return {}
 
 
 def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
@@ -231,7 +256,10 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
 
     poss_shares, pass_cum = cumulative_team_stats(clip)
 
-    # Compact per-frame array: [[track_id, role_code, x, y, observed_int, speed_kmh_or_null], ...]
+    # Compact per-frame array:
+    # [[track_id, role_code, x, y, observed_int, speed_kmh_or_null, (optional u_px, v_px)], ...]
+    folder_ref = getattr(clip, "_folder", None)
+    pixel_anchors = _load_pixel_anchors(folder_ref)
     role_to_code = {"home": 0, "away": 1, "referee": 2, "ball": 3, "unknown": 4}
     frames_out: list[list] = [[] for _ in range(n_frames)]
     for r in clip.frames.itertuples():
@@ -239,16 +267,19 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
         if 0 <= f < n_frames:
             tid = int(r.track_id)
             spd = speed_lookup.get((f, tid)) if bool(r.observed) else None
-            frames_out[f].append(
-                [
-                    tid,
-                    role_to_code.get(str(r.role), 4),
-                    round(float(r.x), 2),
-                    round(float(r.y), 2),
-                    1 if bool(r.observed) else 0,
-                    spd,
-                ]
-            )
+            row_item: list = [
+                tid,
+                role_to_code.get(str(r.role), 4),
+                round(float(r.x), 2),
+                round(float(r.y), 2),
+                1 if bool(r.observed) else 0,
+                spd,
+            ]
+            uv = pixel_anchors.get((f, tid))
+            if uv is not None:
+                row_item.append(uv[0])
+                row_item.append(uv[1])
+            frames_out[f].append(row_item)
 
     # Camera view polygons (sampled every frame or stored compactly).
     polygons: dict[str, list] = {}
@@ -260,7 +291,6 @@ def build_web_bundle(clip: Clip, clip_id: str = "clip") -> dict:
     has_video1 = bool(clip.meta.source_video and Path(clip.meta.source_video).is_file())
     cam2_vid = multicam.get("cam2_source_video") if multicam else None
     has_video2 = bool(cam2_vid and Path(cam2_vid).is_file())
-    folder_ref = getattr(clip, "_folder", None)
     coach_notes = _load_coach_notes(folder_ref)
     homography_pack = _load_homography_bundle(folder_ref, n_frames) if has_video1 else None
 
@@ -338,6 +368,7 @@ def export_static_report(
         bundle["meta"]["has_video1"] = False
         bundle["meta"]["has_video2"] = False
         bundle["homography"] = None
+        bundle["frames"] = [[r[:6] for r in f_rows] for f_rows in bundle["frames"]]
         bundles[cid] = bundle
         order.append(cid)
 
@@ -644,8 +675,6 @@ def _run_auto_extract_job(state: StudioState, job_id: str, payload: dict) -> Non
             state.jobs[job_id].update(kwargs)
 
     try:
-        from .extract.long_match import run_auto_long_extract
-
         video_path_str = payload.get("video_path")
         session_id = payload.get("session_id")
         if video_path_str and Path(video_path_str).is_file():
@@ -666,30 +695,53 @@ def _run_auto_extract_job(state: StudioState, job_id: str, payload: dict) -> Non
         start_s = float(payload.get("start_s") or 0.0)
         end_raw = str(payload.get("end_s") or "").strip()
         end_s = float(end_raw) if end_raw else None
-        sample_fps = float(payload.get("sample_fps") or 2.0)
+        sample_fps = float(payload.get("sample_fps") or 5.0)
         home_name = (payload.get("home_name") or "Home").strip() or "Home"
         away_name = (payload.get("away_name") or "Away").strip() or "Away"
         home_attacks = payload.get("home_attacks") or None
         if home_attacks == "auto":
             home_attacks = None
 
-        update(status="running", stage="Initializing OpenVINO GPU Auto-Extractor...", pct=5)
+        update(status="running", stage="Initializing OpenPitch SOTA 10-FPS GPU Engine...", pct=5)
 
-        def prog(stage_name: str, i: int, n: int):
-            frac = (i / max(1, n)) if n else 1.0
-            update(stage=stage_name, pct=min(94, max(6, round(8 + 86 * frac))))
+        try:
+            from .extract.sota_engine import extract_match_sota
 
-        run_auto_long_extract(
-            video=video_path,
-            out_dir=out_root,
-            start_s=start_s,
-            end_s=end_s,
-            sample_fps=sample_fps,
-            home_name=home_name,
-            away_name=away_name,
-            home_attacks=home_attacks,
-            progress=prog,
-        )
+            def prog_sota(stage_name: str, frac: float):
+                update(stage=stage_name, pct=min(95, max(6, round(6 + 89 * frac))))
+
+            extract_match_sota(
+                video_path=video_path,
+                out_dir=out_root,
+                target_fps=10.0,
+                output_fps=max(2.0, min(10.0, sample_fps)),
+                start_s=start_s,
+                end_s=end_s,
+                home_name=home_name,
+                away_name=away_name,
+                home_attacks=home_attacks,
+                progress_cb=prog_sota,
+            )
+        except Exception as sota_exc:
+            from .extract.long_match import run_auto_long_extract
+
+            update(stage=f"Fallback legacy extractor ({sota_exc})...", pct=8)
+
+            def prog(stage_name: str, i: int, n: int):
+                frac = (i / max(1, n)) if n else 1.0
+                update(stage=stage_name, pct=min(94, max(8, round(8 + 86 * frac))))
+
+            run_auto_long_extract(
+                video=video_path,
+                out_dir=out_root,
+                start_s=start_s,
+                end_s=end_s,
+                sample_fps=sample_fps,
+                home_name=home_name,
+                away_name=away_name,
+                home_attacks=home_attacks,
+                progress=prog,
+            )
         update(stage="Computing SofaScore / FotMob Pro Analytics...", pct=97)
         state.get_bundle(slug, out_root)
         update(status="completed", stage="Complete", pct=100, result_clip=slug)
